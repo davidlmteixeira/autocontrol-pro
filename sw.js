@@ -1,4 +1,4 @@
-const CACHE_NAME = 'autocontrol-pro-v3';
+const CACHE_NAME = 'autocontrol-pro-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const CORE_ASSETS = [
   './js/core/ui.js',
   './js/services/db-local.js',
   './js/services/backup.js',
+  './js/services/db-cloud.js',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
