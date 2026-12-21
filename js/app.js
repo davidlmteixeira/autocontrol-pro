@@ -207,6 +207,7 @@ function renderMaintenance(maintList) {
             <span class="font-semibold">${m.remainingKm <= 0 ? 'Venceu há ' + fmtNum(Math.abs(m.remainingKm)) : 'Faltam ' + fmtNum(m.remainingKm)} km</span>
             <div class="flex gap-1.5">
               <button type="button" data-action="edit-maint" data-id="${escHtml(m.item.id)}" class="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold">Editar</button>
+              <button type="button" data-action="del-maint" data-id="${escHtml(m.item.id)}" class="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 font-semibold">Excluir</button>
               <button type="button" data-action="done-maint" data-id="${escHtml(m.item.id)}" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-semibold">Realizada</button>
             </div>
           </div>
@@ -478,6 +479,14 @@ document.addEventListener('click', async (e) => {
     await persist(); render(); showToast('Abastecimento excluído.');
   } else if (action === 'new-maint') openMaintModal(null);
   else if (action === 'edit-maint') openMaintModal(id);
+  else if (action === 'del-maint') {
+    const item = state.maintenanceItems.find(m => m.id === id);
+    if (!item) return;
+    openConfirmModal('Excluir manutenção?', `Remover "${item.name}" da lista preventiva?`, 'Excluir', async () => {
+      state.maintenanceItems = state.maintenanceItems.filter(m => m.id !== id);
+      await persist(); render(); showToast('Manutenção excluída.');
+    });
+  }
   else if (action === 'done-maint') {
     const item = state.maintenanceItems.find(m => m.id === id);
     if (!item) return;
