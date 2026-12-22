@@ -10,6 +10,8 @@ let state = getDefaultState();
 let backendName = 'IndexedDB';
 let activeTab = 'dashboard';
 let syncTimer = null;
+let lastRemoteUpdatedAt = null;
+let isPushing = false;
 
 function ensureStateShape(s) {
   const base = getDefaultState();
@@ -141,14 +143,35 @@ async function persist(pushCloud = true) {
   updateBadges();
   if (pushCloud && getCloudSession() && navigator.onLine) {
     clearTimeout(syncTimer);
+    isPushing = true;
     syncTimer = setTimeout(async () => {
       try {
-        await cloudPushState(state);
+        const res = await cloudPushState(state);
+        if (res && !res.ok) {
+          showToast(`Falha na nuvem: ${res.reason}`, 'error');
+        } else {
+          lastRemoteUpdatedAt = new Date().toISOString();
+        }
       } catch (err) {
-        console.warn('Sync pendente:', err);
+        showToast('Falha ao sincronizar com a nuvem.', 'error');
+      } finally {
+        isPushing = false;
       }
-    }, 600);
+    }, 250);
   }
+}
+
+async function autoPullFromCloud() {
+  if (!getCloudSession() || !navigator.onLine || isPushing) return;
+  try {
+    const r = await cloudPullState();
+    if (!r || !r.ok || !r.data) return;
+    if (r.updatedAt && r.updatedAt === lastRemoteUpdatedAt) return;
+    lastRemoteUpdatedAt = r.updatedAt || lastRemoteUpdatedAt;
+    state = ensureStateShape(r.data);
+    await saveLocalState(state);
+    renderAll();
+  } catch {}
 }
 
 function switchTab(tab) {
@@ -920,8 +943,15 @@ function bindEvents() {
   });
 
   window.addEventListener('online', () => {
-    if (getCloudSession()) cloudPushState(state).catch(() => {});
+    if (getCloudSession()) autoPullFromCloud();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') autoPullFromCloud();
+  });
+  window.addEventListener('focus', () => autoPullFromCloud());
+  setInterval(() => {
+    if (document.visibilityState === 'visible') autoPullFromCloud();
+  }, 15000);
 }
 
 async function init() {
