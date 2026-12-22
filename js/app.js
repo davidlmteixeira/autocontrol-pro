@@ -483,6 +483,10 @@ function renderAll() {
         </div>
         <div class="text-xs text-slate-500 tabular-nums space-y-0.5">
           <div>Última: ${fmtNum(m.item.lastKm)} km (${fmtDate(m.item.lastDate)}) • a cada ${fmtNum(m.item.intervalKm)} km</div>
+          ${(() => {
+            const lastSrv = [...state.serviceHistory].filter(x => x.ruleId === m.item.id).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
+            return lastSrv ? `<div>Último valor: <b class="text-emerald-600 dark:text-emerald-400">${fmtBRL(lastSrv.cost)}</b>${lastSrv.place ? ` (${escHtml(lastSrv.place)})` : ''}</div>` : '';
+          })()}
           <div class="font-bold text-slate-800 dark:text-slate-100">Vence em ${fmtNum(m.nextDueKm)} km • ${m.remainingKm <= 0 ? `Atrasado ${fmtNum(Math.abs(m.remainingKm))} km` : `Faltam ${fmtNum(m.remainingKm)} km`}</div>
         </div>
         <div class="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${bar}" style="width:${m.pct.toFixed(0)}%"></div></div>
@@ -497,7 +501,9 @@ function renderAll() {
 
   // Service history cards
   const hist = [...state.serviceHistory].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  document.getElementById('serviceHistoryList').innerHTML = hist.map(h => `
+  const totalSrvCost = hist.reduce((acc, x) => acc + (Number(x.cost) || 0), 0);
+  const totalSrvBar = hist.length ? `<div class="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs flex justify-between tabular-nums"><span>${hist.length} serviço(s) no histórico</span><b>Total: ${fmtBRL(totalSrvCost)}</b></div>` : '';
+  document.getElementById('serviceHistoryList').innerHTML = totalSrvBar + hist.map(h => `
     <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 space-y-2">
       <div class="flex items-start justify-between gap-2">
         <div>
