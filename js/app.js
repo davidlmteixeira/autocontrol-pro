@@ -1,512 +1,947 @@
 import { APP_CONFIG } from './config.js';
 import { getTodayISO, createId, fmtNum, fmtBRL, fmtDate, escHtml } from './core/format.js';
-import { calcTripValues, getMaintenanceStatus, getFuelCycleInfo, getFuelAverageStats } from './core/calculations.js';
 import { getDefaultState, recalcCurrentOdometer } from './core/state.js';
 import { showToast, openModal, closeModal, openConfirmModal, applyTheme } from './core/ui.js';
 import { loadLocalState, saveLocalState } from './services/db-local.js';
+import { getCloudSession, cloudSignIn, cloudSignOut, cloudPushState, cloudPullState } from './services/db-cloud.js';
 import { exportJsonBackup, parseJsonBackup, exportTripsCsv, exportMaintenanceCsv } from './services/backup.js';
 
 let state = getDefaultState();
 let backendName = 'IndexedDB';
 let activeTab = 'dashboard';
+let syncTimer = null;
 
-async function persist() {
+function ensureStateShape(s) {
+  const base = getDefaultState();
+  const out = Object.assign({}, base, s || {});
+  out.vehicle = Object.assign({}, base.vehicle, out.vehicle || {});
+  out.trips = Array.isArray(out.trips) ? out.trips : [];
+  out.fuelLogs = Array.isArray(out.fuelLogs) ? out.fuelLogs : [];
+  out.maintenanceItems = Array.isArray(out.maintenanceItems) ? out.maintenanceItems : [];
+  out.serviceHistory = Array.isArray(out.serviceHistory) ? out.serviceHistory : [];
+  if (out.activeTrip === undefined) out.activeTrip = null;
+  return out;
+}
+
+function getLastFuelLog() {
+  if (!state.fuelLogs.length) return null;
+  return [...state.fuelLogs].sort((a, b) => (Number(b.km) || 0) - (Number(a.km) || 0))[0];
+}
+
+function getFuelStats() {
+  const asc = [...state.fuelLogs].sort((a, b) => (Number(a.km) || 0) - (Number(b.km) || 0));
+  const perLogMap = {};
+  let lastFullIdx = -1;
+  let litersSinceFull = 0;
+
+  for (let i = 0; i < asc.length; i++) {
+    const cur = asc[i];
+    const curKm = Number(cur.km) || 0;
+    const curL = Number(cur.liters) || 0;
+    if (i > 0) {
+      const prev = asc[i - 1];
+      const dist = Math.max(0, curKm - (Number(prev.km) || 0));
+      const refL = cur.fullTank ? curL : (Number(prev.liters) || curL);
+      if (dist > 0 && refL > 0) {
+        perLogMap[cur.id] = { dist, kmL: dist / refL, exact: Boolean(cur.fullTank && prev.fullTank) };
+      }
+    }
+    if (lastFullIdx >= 0) {
+      litersSinceFull += curL;
+      if (cur.fullTank) {
+        const fullDist = Math.max(0, curKm - (Number(asc[lastFullIdx].km) || 0));
+        if (fullDist > 0 && litersSinceFull > 0) {
+          perLogMap[cur.id] = { dist: fullDist, kmL: fullDist / litersSinceFull, exact: true };
+        }
+        lastFullIdx = i;
+        litersSinceFull = 0;
+      }
+    } else if (cur.fullTank) {
+      lastFullIdx = i;
+      litersSinceFull = 0;
+    }
+  }
+
+  let cycleAvgKmL = 0;
+  if (asc.length >= 1) {
+    const last = asc[asc.length - 1];
+    const driven = Math.max(0, (Number(state.vehicle.currentOdometer) || 0) - (Number(last.km) || 0));
+    const l = Number(last.liters) || 0;
+    if (driven > 0 && l > 0) cycleAvgKmL = driven / l;
+  }
+  return { perLogMap, cycleAvgKmL };
+}
+
+function getFuelCycle() {
+  const last = getLastFuelLog();
+  const currentKm = Number(state.vehicle.currentOdometer) || 0;
+  if (!last) return { hasFuel: false };
+  const drivenKm = Math.max(0, currentKm - (Number(last.km) || 0));
+  const stats = getFuelStats();
+  const ls = stats.perLogMap[last.id];
+  const hasLastAvg = Boolean(ls && ls.kmL > 0);
+  const lastAvgKmL = hasLastAvg ? ls.kmL : stats.cycleAvgKmL;
+  const liters = Number(last.liters) || 0;
+  const ppl = Number(last.pricePerLiter) || 0;
+  const rangeKm = hasLastAvg && liters > 0 ? liters * lastAvgKmL : 0;
+  const remKm = rangeKm > 0 ? Math.max(0, rangeKm - drivenKm) : 0;
+  const a1 = rangeKm > 0 ? Math.round(rangeKm * 0.85) : (Number(state.vehicle.fuelAlert1) || 90);
+  const a2 = rangeKm > 0 ? Math.round(rangeKm * 0.92) : (Number(state.vehicle.fuelAlert2) || 95);
+  const a3 = rangeKm > 0 ? Math.round(rangeKm) : (Number(state.vehicle.fuelAlert3) || 100);
+  const rate = hasLastAvg && ppl > 0 ? ppl / lastAvgKmL : (Number(state.vehicle.costPerKm) || 0.67);
+  const estCost = drivenKm * rate;
+  const earnings = state.trips.filter(t => t.type === 'uber' && Number(t.kmEnd) > Number(last.km)).reduce((s, t) => s + (Number(t.earnings) || 0), 0);
+  const level = drivenKm >= a3 ? 'crit' : drivenKm >= a2 ? 'high' : drivenKm >= a1 ? 'warn' : 'ok';
+  return { hasFuel: true, last, drivenKm, lastAvgKmL, hasLastAvg, isExact: Boolean(ls && ls.exact), rangeKm, remKm, a1, a2, a3, rate, estCost, earnings, net: earnings - estCost, level };
+}
+
+function getMaintStatus(item) {
+  const cur = Number(state.vehicle.currentOdometer) || 0;
+  const last = Number(item.lastKm) || 0;
+  const interval = Math.max(1, Number(item.intervalKm) || 10000);
+  const alertKm = Number(state.vehicle.maintAlertKm) || 500;
+  const nextDueKm = last + interval;
+  const remainingKm = nextDueKm - cur;
+  const pct = Math.min(100, Math.max(0, ((cur - last) / interval) * 100));
+  if (remainingKm <= 0) return { item, nextDueKm, remainingKm, pct, status: 'overdue', label: 'VENCIDO' };
+  if (remainingKm <= alertKm) return { item, nextDueKm, remainingKm, pct, status: 'warning', label: 'PROVIDENCIAR' };
+  return { item, nextDueKm, remainingKm, pct, status: 'ok', label: 'Em dia' };
+}
+
+function updateBadges() {
+  const session = getCloudSession();
+  const dbBadge = document.getElementById('dbBadge');
+  const cBadge = document.getElementById('cloudBadge');
+  const cText = document.getElementById('cloudStatusText');
+  const loginForm = document.getElementById('cloudLoginForm');
+  const actions = document.getElementById('cloudActions');
+  if (session && session.access_token) {
+    if (dbBadge) dbBadge.textContent = 'Nuvem ✓';
+    if (cBadge) {
+      cBadge.textContent = 'Conectado';
+      cBadge.className = 'px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 whitespace-nowrap';
+    }
+    if (cText) cText.textContent = `Conectado como ${session.user?.email || 'usuário'}`;
+    if (loginForm) loginForm.classList.add('hidden');
+    if (actions) actions.classList.remove('hidden');
+  } else {
+    if (dbBadge) dbBadge.textContent = `Local (${backendName})`;
+    if (cBadge) {
+      cBadge.textContent = 'Offline';
+      cBadge.className = 'px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 whitespace-nowrap';
+    }
+    if (cText) cText.textContent = 'Entre com seu e-mail e senha para sincronizar celular e PC.';
+    if (loginForm) loginForm.classList.remove('hidden');
+    if (actions) actions.classList.add('hidden');
+  }
+}
+
+async function persist(pushCloud = true) {
   backendName = await saveLocalState(state);
-  const badge = document.getElementById('dbBadge');
-  if (badge) badge.textContent = `Salvo (${backendName})`;
+  updateBadges();
+  if (pushCloud && getCloudSession() && navigator.onLine) {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(async () => {
+      try {
+        await cloudPushState(state);
+      } catch (err) {
+        console.warn('Sync pendente:', err);
+      }
+    }, 600);
+  }
 }
 
-function fuelAvgText(fs) {
-  if (fs.avgKmL > 0) return `${fmtNum(fs.avgKmL, 2)} km/L${fs.isExact ? '' : ' est.'}`;
-  if (fs.cycleAvgKmL > 0) return `${fmtNum(fs.cycleAvgKmL, 2)} km/L parc.`;
-  return '--';
+function switchTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab-view').forEach(el => el.classList.remove('active'));
+  const t = document.getElementById(`tab-${tab}`);
+  if (t) t.classList.add('active');
+  document.querySelectorAll('.nav-btn').forEach(btn => {
+    const act = btn.getAttribute('data-tab') === tab;
+    btn.className = `nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap ${act ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'}`;
+  });
+  renderAll();
 }
 
-function renderBanner(maintList) {
-  const el = document.getElementById('alertBanner');
-  const overdue = maintList.filter(m => m.status === 'overdue');
-  const warning = maintList.filter(m => m.status === 'warning');
-  if (!overdue.length && !warning.length) {
-    el.classList.add('hidden');
-    el.innerHTML = '';
+function syncTripUI() {
+  const mode = document.getElementById('tripMode').value || 'start';
+  const type = document.getElementById('tripType').value || 'uber';
+  const isEdit = Boolean(document.getElementById('tripEditId').value);
+  const act = 'border-blue-600 bg-blue-600 text-white';
+  const inact = 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300';
+  document.getElementById('tripModeWrap').classList.toggle('hidden', isEdit);
+  document.getElementById('tripModeStartBtn').className = `py-2 rounded-xl text-xs font-semibold border ${mode === 'start' ? act : inact}`;
+  document.getElementById('tripModeCompleteBtn').className = `py-2 rounded-xl text-xs font-semibold border ${mode === 'complete' ? act : inact}`;
+  document.getElementById('tripTypeUberBtn').className = `py-2 rounded-xl text-xs sm:text-sm font-semibold border ${type === 'uber' ? act : inact}`;
+  document.getElementById('tripTypePersonalBtn').className = `py-2 rounded-xl text-xs sm:text-sm font-semibold border ${type === 'pessoal' ? 'border-violet-600 bg-violet-600 text-white' : inact}`;
+  const isStart = mode === 'start' && !isEdit;
+  document.getElementById('tripKmEndWrap').classList.toggle('hidden', isStart);
+  document.getElementById('tripKmEnd').required = !isStart;
+  document.getElementById('tripKmGrid').className = isStart ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-2 gap-3';
+  document.getElementById('tripUberFields').classList.toggle('hidden', isStart || type !== 'uber');
+  document.getElementById('tripSubmitBtn').textContent = isEdit ? 'Atualizar' : (isStart ? 'Iniciar saída' : 'Salvar Registro');
+  updateKmStartHint();
+}
+
+function updateKmStartHint() {
+  const hint = document.getElementById('tripKmStartHint');
+  const inp = document.getElementById('tripKmStart');
+  const editId = document.getElementById('tripEditId').value;
+  const lastKm = Number(state.vehicle.currentOdometer) || 0;
+  if (!hint || !inp) return;
+  if (editId || lastKm <= 0) {
+    hint.textContent = lastKm > 0 ? `Último registrado: ${fmtNum(lastKm)} km` : '';
     return;
   }
-  const crit = overdue.length > 0;
-  const top = overdue[0] || warning[0];
-  const msg = crit
-    ? `${overdue.length} manutenção(ões) VENCIDA(S)! Mais urgente: ${top.item.name} (${fmtNum(Math.abs(top.remainingKm))} km atrasado).`
-    : `${warning.length} manutenção(ões) faltando ≤ ${state.vehicle.maintAlertKm} km! Próxima: ${top.item.name} (faltam ${fmtNum(top.remainingKm)} km).`;
-  el.className = `rounded-2xl p-3.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm font-medium ${
-    crit
-      ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-      : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-  }`;
-  el.innerHTML = `<span>${escHtml(msg)}</span><button type="button" data-tab="maintenance" class="px-3 py-1.5 rounded-xl text-xs font-bold text-white ${crit ? 'bg-rose-600' : 'bg-amber-600'}">Ver Manutenção</button>`;
+  const typed = Number(inp.value);
+  if (inp.value !== '' && Number.isFinite(typed) && typed !== lastKm) {
+    const diff = Number((typed - lastKm).toFixed(1));
+    hint.textContent = `Último: ${fmtNum(lastKm)} km (diferença ${diff > 0 ? '+' : ''}${fmtNum(diff)} km — pedirá motivo)`;
+    hint.className = 'text-[11px] font-semibold text-amber-600 dark:text-amber-400 mt-1';
+  } else {
+    hint.textContent = `Último KM registrado: ${fmtNum(lastKm)} km`;
+    hint.className = 'text-[11px] text-emerald-600 dark:text-emerald-400 mt-1';
+  }
 }
 
-function renderDashboard(maintList) {
+function resetTripForm(type = 'uber') {
+  document.getElementById('tripEditId').value = '';
+  document.getElementById('tripMode').value = 'start';
+  document.getElementById('tripType').value = type;
+  document.getElementById('tripFormTitle').textContent = 'Novo Registro de KM';
+  document.getElementById('tripCancelEditBtn').classList.add('hidden');
+  document.getElementById('tripDate').value = getTodayISO();
+  document.getElementById('tripKmStart').value = state.vehicle.currentOdometer || '';
+  document.getElementById('tripKmEnd').value = '';
+  document.getElementById('tripEarnings').value = '';
+  document.getElementById('tripCostPerKm').value = state.vehicle.costPerKm || 0.67;
+  document.getElementById('tripNote').value = '';
+  syncTripUI();
+}
+
+function resetFuelForm() {
+  document.getElementById('fuelEditId').value = '';
+  document.getElementById('fuelFormTitle').textContent = 'Registrar Abastecimento';
+  document.getElementById('fuelSubmitBtn').textContent = 'Salvar Abastecimento';
+  document.getElementById('fuelCancelEditBtn').classList.add('hidden');
+  document.getElementById('fuelDate').value = getTodayISO();
+  document.getElementById('fuelKm').value = state.vehicle.currentOdometer || '';
+  document.getElementById('fuelTotal').value = '';
+  const lf = getLastFuelLog();
+  document.getElementById('fuelPrice').value = lf ? lf.pricePerLiter : '5.99';
+  document.getElementById('fuelStation').value = '';
+  document.getElementById('fuelFullTank').checked = false;
+  updateFuelPreview();
+}
+
+function updateFuelPreview() {
+  const total = Number(document.getElementById('fuelTotal').value) || 0;
+  const price = Number(document.getElementById('fuelPrice').value) || 0;
+  const km = Number(document.getElementById('fuelKm').value) || 0;
+  const liters = price > 0 ? total / price : 0;
+  document.getElementById('prevLiters').textContent = `${fmtNum(liters, 2)} L`;
+  const last = getLastFuelLog();
+  if (last && km > Number(last.km) && liters > 0) {
+    document.getElementById('prevAvg').textContent = `~${fmtNum((km - Number(last.km)) / liters, 2)} km/L`;
+  } else {
+    document.getElementById('prevAvg').textContent = '—';
+  }
+}
+
+function renderAll() {
+  document.getElementById('headerSub').textContent = `${state.vehicle.name} • ${fmtNum(state.vehicle.currentOdometer)} km`;
+  const statuses = state.maintenanceItems.map(getMaintStatus).sort((a, b) => a.remainingKm - b.remainingKm);
+  const overdue = statuses.filter(m => m.status === 'overdue');
+  const warning = statuses.filter(m => m.status === 'warning');
+
+  // Alert banner (hidden on maintenance tab)
+  const alertEl = document.getElementById('alertBanner');
+  if (activeTab === 'maintenance' || (!overdue.length && !warning.length)) {
+    alertEl.classList.add('hidden');
+    alertEl.innerHTML = '';
+  } else {
+    const isCrit = overdue.length > 0;
+    const top = overdue[0] || warning[0];
+    const msg = isCrit
+      ? `${overdue.length} manutenção(ões) VENCIDA(S)! Mais urgente: ${top.item.name} (${fmtNum(Math.abs(top.remainingKm))} km atrasado).`
+      : `${warning.length} manutenção(ões) próxima(s)! ${top.item.name} (faltam ${fmtNum(top.remainingKm)} km).`;
+    alertEl.className = `rounded-2xl p-3.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${isCrit ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200' : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'}`;
+    alertEl.innerHTML = `
+      <div class="text-xs sm:text-sm font-medium">${escHtml(msg)}</div>
+      <div class="flex gap-2 shrink-0 flex-wrap">
+        <button type="button" data-action="complete-maint" data-id="${escHtml(top.item.id)}" class="px-3.5 py-2 rounded-xl text-xs font-bold text-white whitespace-nowrap ${isCrit ? 'bg-rose-600' : 'bg-amber-600'}">Providenciar Agora</button>
+        <button type="button" data-action="go-maintenance" class="px-3 py-2 rounded-xl text-xs font-semibold border whitespace-nowrap ${isCrit ? 'border-rose-300 dark:border-rose-700' : 'border-amber-300 dark:border-amber-700'}">Ver todas</button>
+      </div>
+    `;
+  }
+
+  // Active trip banner
+  const activeEl = document.getElementById('activeTripBanner');
+  if (!state.activeTrip) {
+    activeEl.classList.add('hidden');
+    activeEl.innerHTML = '';
+  } else {
+    const a = state.activeTrip;
+    const isU = a.type === 'uber';
+    activeEl.className = `rounded-2xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${isU ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800' : 'bg-violet-50 dark:bg-violet-950/40 border-violet-200 dark:border-violet-800'}`;
+    activeEl.innerHTML = `
+      <div class="min-w-0">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white ${isU ? 'bg-blue-600' : 'bg-violet-600'}">Trajeto em andamento • ${isU ? 'Uber' : 'Pessoal'}</span>
+        <div class="font-extrabold text-sm sm:text-base mt-1 tabular-nums">Saída: ${fmtNum(a.kmStart)} km <span class="text-xs font-normal text-slate-500">(${fmtDate(a.date)}${a.startTime ? ' ' + a.startTime : ''})</span></div>
+        ${a.note ? `<div class="text-xs text-slate-500 truncate">${escHtml(a.note)}</div>` : ''}
+      </div>
+      <div class="flex gap-2 shrink-0 flex-wrap">
+        <button type="button" data-action="finish-active" class="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold whitespace-nowrap">Finalizar chegada</button>
+        <button type="button" data-action="cancel-active" class="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold whitespace-nowrap">Cancelar</button>
+      </div>
+    `;
+  }
+
+  // Dashboard KPIs
   const uberKm = state.trips.filter(t => t.type === 'uber').reduce((s, t) => s + (Number(t.km) || 0), 0);
   const persKm = state.trips.filter(t => t.type === 'pessoal').reduce((s, t) => s + (Number(t.km) || 0), 0);
-  const profit = state.trips.filter(t => t.type === 'uber').reduce((s, t) => s + (Number(t.profit) || 0), 0);
-  const fc = getFuelCycleInfo(state);
-  const fs = getFuelAverageStats(state.fuelLogs, state.vehicle.currentOdometer);
-  const topMaint = [...maintList].sort((a, b) => a.remainingKm - b.remainingKm).slice(0, 4);
-
-  return `
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-        <div class="flex justify-between items-center"><p class="text-xs text-slate-500">Odômetro</p><button type="button" data-action="edit-vehicle" class="text-[11px] font-semibold text-blue-600 hover:underline">Editar</button></div>
-        <p class="text-xl font-extrabold mt-1">${fmtNum(state.vehicle.currentOdometer)} km</p>
-      </div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4"><p class="text-xs text-slate-500">Uber / Pessoal</p><p class="text-xl font-extrabold mt-1 text-blue-600">${fmtNum(uberKm)} <span class="text-slate-400 text-sm">/ ${fmtNum(persKm)}</span></p></div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4"><p class="text-xs text-slate-500">Lucro Uber</p><p class="text-xl font-extrabold mt-1 text-emerald-600">${fmtBRL(profit)}</p></div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4"><p class="text-xs text-slate-500">Média Combustível</p><p class="text-xl font-extrabold mt-1 text-emerald-600">${fuelAvgText(fs)}</p></div>
+  const uberProfit = state.trips.filter(t => t.type === 'uber').reduce((s, t) => s + (Number(t.profit) || 0), 0);
+  const fc = getFuelCycle();
+  document.getElementById('dashKpis').innerHTML = `
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 shadow-sm">
+      <div class="text-[11px] text-slate-500 font-medium">Odômetro</div>
+      <div class="text-lg sm:text-2xl font-extrabold tabular-nums mt-0.5">${fmtNum(state.vehicle.currentOdometer)} <span class="text-xs font-semibold text-slate-400">km</span></div>
     </div>
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <div class="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
-        <div class="flex justify-between items-center"><h2 class="font-bold text-base">Próximas Manutenções (alerta ≤ ${state.vehicle.maintAlertKm} km)</h2><button type="button" data-tab="maintenance" class="text-xs font-semibold text-blue-600 hover:underline">Gerenciar</button></div>
-        ${topMaint.map(m => `
-          <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800">
-            <div class="flex justify-between gap-2 text-sm font-semibold mb-1.5">
-              <span>${escHtml(m.item.name)}</span>
-              <span class="px-2 py-0.5 rounded-full text-[11px] font-bold ${m.status === 'overdue' ? 'bg-rose-600 text-white' : m.status === 'warning' ? 'bg-amber-500 text-white' : 'bg-emerald-100 text-emerald-700'}">${m.label}</span>
-            </div>
-            <div class="text-xs text-slate-500 mb-1.5">Vence em ${fmtNum(m.nextDueKm)} km • ${m.remainingKm <= 0 ? 'Atrasado ' + fmtNum(Math.abs(m.remainingKm)) : 'Faltam ' + fmtNum(m.remainingKm)} km</div>
-            <div class="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${m.status === 'overdue' ? 'bg-rose-500' : m.status === 'warning' ? 'bg-amber-500' : 'bg-emerald-500'}" style="width:${m.pct.toFixed(0)}%"></div></div>
-          </div>
-        `).join('')}
-      </div>
-      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
-        <h2 class="font-bold text-base">Desde o último abastecimento</h2>
-        ${fc.hasFuel ? `
-          <p class="text-3xl font-extrabold">${fmtNum(fc.drivenKm)} <span class="text-sm text-slate-400">km</span></p>
-          <p class="text-xs text-slate-500">Alertas: ${fc.a1} / ${fc.a2} / ${fc.a3} km • Último: ${fmtNum(fc.last.km)} km</p>
-          <div class="text-xs space-y-1 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <div class="flex justify-between"><span>Custo estimado:</span><span class="font-semibold text-rose-600">${fmtBRL(fc.estimatedCost)}</span></div>
-            <div class="flex justify-between"><span>Ganhos Uber:</span><span class="font-semibold text-blue-600">${fmtBRL(fc.uberEarningsSince)}</span></div>
-            <div class="flex justify-between"><span>Resultado:</span><span class="font-bold text-emerald-600">${fmtBRL(fc.netSince)}</span></div>
-            <div class="flex justify-between pt-1 border-t border-slate-100 dark:border-slate-800"><span>Média atual:</span><span class="font-bold text-emerald-600">${fuelAvgText(fs)}</span></div>
-          </div>
-        ` : `<p class="text-sm text-slate-500">Registre um abastecimento.</p>`}
-      </div>
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 shadow-sm">
+      <div class="text-[11px] text-slate-500 font-medium">Uber / Pessoal</div>
+      <div class="text-lg sm:text-2xl font-extrabold tabular-nums mt-0.5 text-blue-600 dark:text-blue-400">${fmtNum(uberKm)} <span class="text-xs text-slate-400">/ ${fmtNum(persKm)}</span></div>
+    </div>
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 shadow-sm">
+      <div class="text-[11px] text-slate-500 font-medium">Lucro Uber</div>
+      <div class="text-lg sm:text-2xl font-extrabold tabular-nums mt-0.5 text-emerald-600 dark:text-emerald-400">${fmtBRL(uberProfit)}</div>
+    </div>
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 shadow-sm">
+      <div class="text-[11px] text-slate-500 font-medium">Média Últ. Abast.</div>
+      <div class="text-lg sm:text-2xl font-extrabold tabular-nums mt-0.5 text-emerald-600 dark:text-emerald-400">${fc.hasFuel && fc.lastAvgKmL > 0 ? `${fmtNum(fc.lastAvgKmL, 1)} <span class="text-xs">km/L</span>` : '—'}</div>
     </div>
   `;
-}
 
-function renderTrips() {
-  const rows = [...state.trips].sort((a, b) => String(b.date).localeCompare(String(a.date)) || b.kmEnd - a.kmEnd);
-  return `
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <form id="tripForm" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3 h-fit">
-        <h2 class="font-bold text-base">Novo KM (Uber / Pessoal)</h2>
-        <select id="tType" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm">
-          <option value="uber">Uber / App</option>
-          <option value="pessoal">Pessoal</option>
-        </select>
-        <input id="tDate" type="date" value="${getTodayISO()}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-        <div class="grid grid-cols-2 gap-2">
-          <input id="tStart" type="number" step="0.1" value="${state.vehicle.currentOdometer}" placeholder="KM saída" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-          <input id="tEnd" type="number" step="0.1" placeholder="KM retorno" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+  // Dashboard Maintenance
+  document.getElementById('dashMaintList').innerHTML = statuses.slice(0, 4).map(m => {
+    const badge = m.status === 'overdue' ? 'bg-rose-600 text-white' : m.status === 'warning' ? 'bg-amber-500 text-white' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300';
+    const bar = m.status === 'overdue' ? 'bg-rose-500' : m.status === 'warning' ? 'bg-amber-500' : 'bg-emerald-500';
+    return `
+      <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 space-y-1.5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="text-xs sm:text-sm font-semibold leading-snug">${escHtml(m.item.name)}</div>
+          <span class="shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full text-[10px] font-bold ${badge}">${m.label}</span>
         </div>
-        <input id="tEarn" type="number" step="0.01" min="0" placeholder="Ganho bruto Uber (R$)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-        <input id="tNote" type="text" placeholder="Observação" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-        <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold">Salvar KM</button>
-      </form>
-      <div class="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 overflow-x-auto">
-        <h2 class="font-bold text-base mb-3">Histórico (${rows.length})</h2>
-        <div class="divide-y divide-slate-100 dark:divide-slate-800">
-          ${rows.map(t => `
-            <div class="py-3 flex items-center justify-between gap-2 text-xs sm:text-sm">
-              <div><span class="px-2 py-0.5 rounded font-bold uppercase text-[10px] ${t.type === 'uber' ? 'bg-blue-100 text-blue-700' : 'bg-violet-100 text-violet-700'}">${t.type}</span> <strong>${fmtNum(t.kmStart)} → ${fmtNum(t.kmEnd)}</strong> (${fmtNum(t.km)} km)<div class="text-xs text-slate-500">${fmtDate(t.date)} ${t.note ? '• ' + escHtml(t.note) : ''}</div></div>
-              <div class="flex items-center gap-2 shrink-0">
-                ${t.type === 'uber' ? `<span class="font-bold text-emerald-600 mr-1">${fmtBRL(t.profit)}</span>` : ''}
-                <button type="button" data-action="edit-trip" data-id="${escHtml(t.id)}" class="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold">Editar</button>
-                <button type="button" data-action="del-trip" data-id="${escHtml(t.id)}" class="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold">Excluir</button>
-              </div>
-            </div>
-          `).join('') || '<p class="text-sm text-slate-500 py-4">Nenhum registro.</p>'}
+        <div class="text-[11px] text-slate-500 tabular-nums">Vence em ${fmtNum(m.nextDueKm)} km • ${m.remainingKm <= 0 ? `Atrasado ${fmtNum(Math.abs(m.remainingKm))} km` : `Faltam ${fmtNum(m.remainingKm)} km`}</div>
+        <div class="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${bar}" style="width:${m.pct.toFixed(0)}%"></div></div>
+      </div>
+    `;
+  }).join('') || '<p class="text-xs text-slate-500">Nenhuma regra cadastrada.</p>';
+
+  // Dashboard Fuel Card
+  const fuelEl = document.getElementById('dashFuelCard');
+  if (!fc.hasFuel) {
+    fuelEl.innerHTML = '<p class="text-xs text-slate-500">Registre um abastecimento para acompanhar a autonomia.</p>';
+  } else {
+    const pct = Math.min(100, (fc.drivenKm / Math.max(1, fc.a3)) * 100);
+    const bar = fc.level === 'crit' ? 'bg-rose-500' : fc.level === 'high' ? 'bg-orange-500' : fc.level === 'warn' ? 'bg-amber-500' : 'bg-emerald-500';
+    fuelEl.innerHTML = `
+      <div class="flex items-baseline justify-between tabular-nums">
+        <span class="text-2xl font-extrabold">${fmtNum(fc.drivenKm)} <span class="text-xs font-semibold text-slate-400">km</span></span>
+        <span class="text-xs text-slate-500">Último: ${fmtNum(fc.last.km)} km</span>
+      </div>
+      <div class="h-2.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${bar}" style="width:${pct.toFixed(0)}%"></div></div>
+      <div class="text-[11px] text-slate-500 flex justify-between gap-2 tabular-nums">
+        <span>${fc.rangeKm > 0 ? `Autonomia ~${fmtNum(fc.rangeKm, 0)} km (restam ~${fmtNum(fc.remKm, 0)} km)` : `Alertas: ${fc.a1} / ${fc.a2} / ${fc.a3} km`}</span>
+        <span class="shrink-0">${fmtDate(fc.last.date)}</span>
+      </div>
+      <div class="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1 text-xs tabular-nums">
+        <div class="flex justify-between"><span class="text-slate-500">Média último abast.:</span><b class="text-emerald-600">${fc.lastAvgKmL > 0 ? `${fmtNum(fc.lastAvgKmL, 1)} km/L${fc.hasLastAvg ? (fc.isExact ? '' : ' (est.)') : ' (parc.)'}` : '—'}</b></div>
+        <div class="flex justify-between"><span class="text-slate-500">Custo (${fmtBRL(fc.rate)}/km):</span><b class="text-rose-600">${fmtBRL(fc.estCost)}</b></div>
+        <div class="flex justify-between"><span class="text-slate-500">Ganhos Uber ciclo:</span><b class="text-blue-600">${fmtBRL(fc.earnings)}</b></div>
+        <div class="flex justify-between pt-1 border-t border-slate-100 dark:border-slate-800"><span class="text-slate-500">Resultado:</span><b class="${fc.net >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${fmtBRL(fc.net)}</b></div>
+      </div>
+    `;
+  }
+
+  // Dashboard recent trips
+  const recent = [...state.trips].sort((a, b) => String(b.date).localeCompare(String(a.date)) || (Number(b.kmEnd) - Number(a.kmEnd))).slice(0, 5);
+  document.getElementById('dashRecentTrips').innerHTML = recent.map(t => `
+    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <span class="px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${t.type === 'uber' ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300' : 'bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'}">${t.type === 'uber' ? 'Uber' : 'Pessoal'}</span>
+          <span class="text-xs font-bold tabular-nums">${fmtNum(t.kmStart)} → ${fmtNum(t.kmEnd)} km</span>
         </div>
+        <div class="text-[11px] text-slate-500 truncate mt-0.5">${fmtDate(t.date)} • ${fmtNum(t.km)} km${t.note ? ' • ' + escHtml(t.note) : ''}</div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        ${t.type === 'uber' ? `<span class="text-xs font-bold text-emerald-600 tabular-nums">${fmtBRL(t.profit)}</span>` : ''}
+        <button type="button" data-action="delete-trip" data-id="${escHtml(t.id)}" class="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 text-[11px] font-semibold">Excluir</button>
       </div>
     </div>
-  `;
-}
+  `).join('') || '<p class="text-xs text-slate-500 text-center py-3">Nenhum registro ainda.</p>';
 
-function renderFuel() {
-  const fs = getFuelAverageStats(state.fuelLogs, state.vehicle.currentOdometer);
-  const fc = getFuelCycleInfo(state);
-  const rows = [...state.fuelLogs].sort((a, b) => Number(b.km) - Number(a.km));
-  const costKmTxt = fs.avgCostPerKm > 0
-    ? `${fmtBRL(fs.avgCostPerKm)}/km`
-    : (fc.hasFuel && fs.cycleAvgKmL > 0 ? `${fmtBRL((Number(fc.last.pricePerLiter) || 0) / fs.cycleAvgKmL)}/km` : '--');
-  return `
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <form id="fuelForm" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3 h-fit">
-        <h2 class="font-bold text-base">Registrar Abastecimento</h2>
-        <input id="fDate" type="date" value="${getTodayISO()}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-        <input id="fKm" type="number" step="0.1" value="${state.vehicle.currentOdometer}" placeholder="KM atual" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-        <div class="grid grid-cols-2 gap-2">
-          <input id="fVal" type="number" step="0.01" min="0.01" placeholder="Valor (R$)" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
-          <input id="fPrice" type="number" step="0.001" min="0.01" value="${fc.hasFuel ? fc.last.pricePerLiter : ''}" placeholder="Preço/L" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+  // Trips tab (mobile-first cards)
+  const filter = document.getElementById('tripFilter').value || 'all';
+  const trips = state.trips.filter(t => filter === 'all' || t.type === filter).sort((a, b) => String(b.date).localeCompare(String(a.date)) || (Number(b.kmEnd) - Number(a.kmEnd)));
+  const totalKm = trips.reduce((s, t) => s + (Number(t.km) || 0), 0);
+  document.getElementById('tripsSummary').textContent = `${trips.length} registro(s) • ${fmtNum(totalKm)} km`;
+  document.getElementById('tripsList').innerHTML = trips.map(t => `
+    <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase ${t.type === 'uber' ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300' : 'bg-violet-100 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300'}">${t.type === 'uber' ? 'Uber' : 'Pessoal'}</span>
+          <span class="text-xs text-slate-500">${fmtDate(t.date)}</span>
         </div>
-        <select id="fType" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"><option>Gasolina</option><option>Etanol</option><option>GNV</option></select>
-        <label class="flex items-center gap-2 text-sm"><input id="fFull" type="checkbox" /> Tanque cheio</label>
-        <div id="fuelPreviewBox" class="p-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs flex justify-between">
-          <span>Litros: <strong id="prevLiters">0,00 L</strong></span>
-          <span>Média est.: <strong id="prevAvg" class="text-emerald-600">--</strong></span>
+        <span class="text-sm font-extrabold tabular-nums">${fmtNum(t.km)} km</span>
+      </div>
+      <div class="text-xs font-semibold tabular-nums">${fmtNum(t.kmStart)} → ${fmtNum(t.kmEnd)} km</div>
+      ${t.note ? `<p class="text-xs text-slate-500">${escHtml(t.note)}</p>` : ''}
+      ${t.kmDiffReason ? `<p class="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Ajuste saída (${t.kmDiff > 0 ? '+' : ''}${fmtNum(t.kmDiff)} km): ${escHtml(t.kmDiffReason)}</p>` : ''}
+      ${t.type === 'uber' ? `
+        <div class="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70 text-[11px] tabular-nums">
+          <div><div class="text-slate-400">Bruto</div><b>${fmtBRL(t.earnings)}</b></div>
+          <div><div class="text-slate-400">Custo</div><b class="text-rose-600">${fmtBRL(t.cost)}</b></div>
+          <div class="text-right"><div class="text-slate-400">Lucro</div><b class="text-emerald-600">${fmtBRL(t.profit)}</b></div>
         </div>
-        <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">Salvar Abastecimento</button>
-      </form>
-      <div class="lg:col-span-2 space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div class="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-2xl p-4">
-            <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-300">Média Geral de Consumo</div>
-            <div class="text-2xl font-extrabold text-emerald-700 dark:text-emerald-300 mt-0.5">${fuelAvgText(fs)}</div>
-            <div class="text-[11px] text-slate-500 mt-0.5">${fs.isExact ? 'Exata (tanque cheio)' : 'Baseada no ciclo / parcial'}</div>
-          </div>
-          <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-            <div class="text-xs font-semibold text-slate-500">Custo Combustível / KM</div>
-            <div class="text-2xl font-extrabold mt-0.5">${costKmTxt}</div>
-            <div class="text-[11px] text-slate-500 mt-0.5">${fc.hasFuel ? 'Últ. preço: ' + fmtBRL(fc.last.pricePerLiter) + '/L' : 'Sem abastecimento'}</div>
-          </div>
-        </div>
-        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 divide-y divide-slate-100 dark:divide-slate-800">
-          ${rows.map(f => {
-            const st = fs.perLogMap[f.id];
-            return `<div class="py-3 flex justify-between items-center gap-2 text-xs sm:text-sm">
-              <div><strong>${fmtNum(f.km)} km</strong> • ${escHtml(f.fuelType)} ${f.fullTank ? '(Cheio)' : ''}<div class="text-xs text-slate-500">${fmtDate(f.date)} • ${fmtNum(f.liters, 2)} L (${fmtBRL(f.pricePerLiter)}/L)${st ? ' • <strong class="text-emerald-600">' + fmtNum(st.kmL, 2) + ' km/L' + (st.exact ? '' : ' est.') + '</strong>' : ''}</div></div>
-              <div class="flex items-center gap-2 shrink-0">
-                <strong class="mr-1">${fmtBRL(f.totalValue)}</strong>
-                <button type="button" data-action="edit-fuel" data-id="${escHtml(f.id)}" class="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold">Editar</button>
-                <button type="button" data-action="del-fuel" data-id="${escHtml(f.id)}" class="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-600 text-xs font-semibold">Excluir</button>
-              </div>
-            </div>`;
-          }).join('') || '<p class="text-sm text-slate-500">Nenhum abastecimento.</p>'}
-        </div>
+      ` : ''}
+      <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+        <button type="button" data-action="edit-trip" data-id="${escHtml(t.id)}" class="py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold">Editar</button>
+        <button type="button" data-action="delete-trip" data-id="${escHtml(t.id)}" class="py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold">Excluir</button>
       </div>
     </div>
-  `;
-}
+  `).join('') || '<p class="text-xs text-slate-500 text-center py-6">Nenhum registro de KM.</p>';
 
-function renderMaintenance(maintList) {
-  const sorted = [...maintList].sort((a, b) => a.remainingKm - b.remainingKm);
-  return `
-    <div class="flex justify-between items-center">
-      <p class="text-xs text-slate-500">Alertas automáticos faltando <strong>${state.vehicle.maintAlertKm} km</strong> ou menos para vencer.</p>
-      <button type="button" data-action="new-maint" class="px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold">+ Nova Manutenção</button>
-    </div>
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-      ${sorted.map(m => `
-        <div class="bg-white dark:bg-slate-900 border ${m.status === 'overdue' ? 'border-rose-300 dark:border-rose-800' : m.status === 'warning' ? 'border-amber-300 dark:border-amber-700' : 'border-slate-200 dark:border-slate-800'} rounded-2xl p-5 space-y-3">
-          <div class="flex justify-between items-start gap-2">
-            <div><div class="text-[11px] uppercase text-slate-400 font-semibold">${escHtml(m.item.category)}</div><h3 class="font-bold text-sm sm:text-base">${escHtml(m.item.name)}</h3></div>
-            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${m.status === 'overdue' ? 'bg-rose-600 text-white' : m.status === 'warning' ? 'bg-amber-500 text-white' : 'bg-emerald-100 text-emerald-700'}">${m.label}</span>
+  // Fuel tab (mobile-first cards)
+  const fs = getFuelStats();
+  const fuels = [...state.fuelLogs].sort((a, b) => String(b.date).localeCompare(String(a.date)) || (Number(b.km) - Number(a.km)));
+  document.getElementById('fuelList').innerHTML = fuels.map(f => {
+    const st = fs.perLogMap[f.id];
+    return `
+      <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 space-y-2">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <div class="font-bold text-sm">${escHtml(f.fuelType)} ${f.fullTank ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">Cheio</span>' : ''}</div>
+            <div class="text-[11px] text-slate-500">${fmtDate(f.date)} • ${escHtml(f.payment)}${f.station ? ' • ' + escHtml(f.station) : ''}</div>
           </div>
-          <div class="text-xs text-slate-500">Última: ${fmtNum(m.item.lastKm)} km • Intervalo: ${fmtNum(m.item.intervalKm)} km • Próx.: <strong>${fmtNum(m.nextDueKm)} km</strong></div>
-          <div class="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${m.status === 'overdue' ? 'bg-rose-500' : m.status === 'warning' ? 'bg-amber-500' : 'bg-emerald-500'}" style="width:${m.pct.toFixed(1)}%"></div></div>
-          <div class="flex flex-wrap justify-between items-center gap-2 text-xs">
-            <span class="font-semibold">${m.remainingKm <= 0 ? 'Venceu há ' + fmtNum(Math.abs(m.remainingKm)) : 'Faltam ' + fmtNum(m.remainingKm)} km</span>
-            <div class="flex gap-1.5">
-              <button type="button" data-action="edit-maint" data-id="${escHtml(m.item.id)}" class="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold">Editar</button>
-              <button type="button" data-action="del-maint" data-id="${escHtml(m.item.id)}" class="px-2.5 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 font-semibold">Excluir</button>
-              <button type="button" data-action="done-maint" data-id="${escHtml(m.item.id)}" class="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-semibold">Realizada</button>
-            </div>
+          <div class="text-right tabular-nums">
+            <div class="font-extrabold text-sm">${fmtBRL(f.totalValue)}</div>
+            <div class="text-[11px] text-slate-500">${fmtNum(f.liters, 2)} L</div>
           </div>
         </div>
-      `).join('')}
+        <div class="flex justify-between text-xs pt-1.5 border-t border-slate-200/70 dark:border-slate-700/70 tabular-nums">
+          <span class="font-semibold">KM: ${fmtNum(f.km)}</span>
+          <span class="font-bold ${st ? (st.exact ? 'text-emerald-600' : 'text-amber-600') : 'text-slate-400'}">${st ? `${fmtNum(st.kmL, 2)} km/L${st.exact ? '' : ' (est.)'}` : `${fmtBRL(f.pricePerLiter)}/L`}</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+          <button type="button" data-action="edit-fuel" data-id="${escHtml(f.id)}" class="py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold">Editar</button>
+          <button type="button" data-action="delete-fuel" data-id="${escHtml(f.id)}" class="py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold">Excluir</button>
+        </div>
+      </div>
+    `;
+  }).join('') || '<p class="text-xs text-slate-500 text-center py-6">Nenhum abastecimento ainda.</p>';
+
+  // Maintenance tab
+  document.getElementById('maintGrid').innerHTML = statuses.map(m => {
+    const badge = m.status === 'overdue' ? 'bg-rose-600 text-white' : m.status === 'warning' ? 'bg-amber-500 text-white' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300';
+    const bar = m.status === 'overdue' ? 'bg-rose-500' : m.status === 'warning' ? 'bg-amber-500' : 'bg-emerald-500';
+    return `
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-2.5">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <div class="text-[10px] uppercase font-bold text-slate-400">${escHtml(m.item.category || 'Geral')}</div>
+            <h3 class="font-bold text-sm leading-snug">${escHtml(m.item.name)}</h3>
+          </div>
+          <span class="shrink-0 whitespace-nowrap px-2.5 py-0.5 rounded-full text-[10px] font-bold ${badge}">${m.label}</span>
+        </div>
+        <div class="text-xs text-slate-500 tabular-nums space-y-0.5">
+          <div>Última: ${fmtNum(m.item.lastKm)} km (${fmtDate(m.item.lastDate)}) • a cada ${fmtNum(m.item.intervalKm)} km</div>
+          <div class="font-bold text-slate-800 dark:text-slate-100">Vence em ${fmtNum(m.nextDueKm)} km • ${m.remainingKm <= 0 ? `Atrasado ${fmtNum(Math.abs(m.remainingKm))} km` : `Faltam ${fmtNum(m.remainingKm)} km`}</div>
+        </div>
+        <div class="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${bar}" style="width:${m.pct.toFixed(0)}%"></div></div>
+        <div class="flex gap-2 flex-wrap pt-2 border-t border-slate-100 dark:border-slate-800">
+          <button type="button" data-action="complete-maint" data-id="${escHtml(m.item.id)}" class="flex-1 min-w-[110px] py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">Realizada</button>
+          <button type="button" data-action="edit-maint" data-id="${escHtml(m.item.id)}" class="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold">Editar</button>
+          <button type="button" data-action="delete-maint" data-id="${escHtml(m.item.id)}" class="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold">Excluir</button>
+        </div>
+      </div>
+    `;
+  }).join('') || '<p class="text-xs text-slate-500">Nenhuma manutenção cadastrada.</p>';
+
+  // Service history cards
+  const hist = [...state.serviceHistory].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  document.getElementById('serviceHistoryList').innerHTML = hist.map(h => `
+    <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 space-y-2">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <div class="font-bold text-sm">${escHtml(h.name)}</div>
+          <div class="text-[11px] text-slate-500">${fmtDate(h.date)} • ${fmtNum(h.km)} km${h.place ? ' • ' + escHtml(h.place) : ''}</div>
+        </div>
+        <span class="font-extrabold text-sm tabular-nums">${fmtBRL(h.cost)}</span>
+      </div>
+      ${h.notes ? `<p class="text-[11px] text-slate-500">${escHtml(h.notes)}</p>` : ''}
+      <button type="button" data-action="delete-history" data-id="${escHtml(h.id)}" class="w-full py-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold">Excluir</button>
     </div>
-  `;
+  `).join('') || '<p class="text-xs text-slate-500 text-center py-4">Nenhum serviço realizado.</p>';
+
+  updateBadges();
+  if (window.lucide) window.lucide.createIcons();
 }
 
-function renderBackup() {
-  return `
-    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
-      <div class="flex justify-between items-center">
-        <h2 class="font-bold text-base">Backup e Configurações (${backendName})</h2>
-        <button type="button" data-action="edit-vehicle" class="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold">Editar Veículo / Alertas</button>
+function openConfirmKmDiffModal({ lastKm, kmStart, label, onConfirm }) {
+  const diff = Number((kmStart - lastKm).toFixed(1));
+  openModal('Confirmar diferença de KM', `
+    <form id="kmDiffForm" class="space-y-3">
+      <div class="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs space-y-1 tabular-nums">
+        <div class="flex justify-between"><span>Último registrado:</span><b>${fmtNum(lastKm)} km</b></div>
+        <div class="flex justify-between"><span>Informado:</span><b>${fmtNum(kmStart)} km</b></div>
+        <div class="flex justify-between"><span>Diferença:</span><b class="text-amber-700">${diff > 0 ? '+' : ''}${fmtNum(diff)} km</b></div>
       </div>
-      <p class="text-xs text-slate-500">Exporte uma cópia JSON toda semana para manter segurança total além do IndexedDB.</p>
-      <div class="flex flex-wrap gap-2">
-        <button type="button" data-action="exp-json" class="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs sm:text-sm font-semibold">Baixar Backup .JSON</button>
-        <button type="button" data-action="exp-csv-trips" class="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold">Exportar CSV KM/Uber</button>
-        <button type="button" data-action="exp-csv-maint" class="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold">Exportar CSV Manutenção</button>
+      <textarea id="kmDiffReason" rows="3" required placeholder="Motivo obrigatório da diferença (ex.: ajuste pelo painel, ida ao mercado não marcada)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"></textarea>
+      <div class="flex gap-2">
+        <button type="submit" class="flex-1 py-2.5 rounded-xl bg-amber-600 text-white text-sm font-bold">${escHtml(label)}</button>
+        <button type="button" data-action="close-modal" class="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold">Voltar</button>
       </div>
-      <div class="pt-3 border-t border-slate-100 dark:border-slate-800">
-        <label class="block text-xs font-semibold mb-2">Restaurar Backup (.JSON)</label>
-        <input id="impJson" type="file" accept=".json,application/json" class="text-xs" />
-      </div>
-    </div>
-  `;
+    </form>
+  `);
+  document.getElementById('kmDiffForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = document.getElementById('kmDiffReason').value.trim();
+    if (!reason) return;
+    closeModal();
+    await onConfirm(diff, reason);
+  });
 }
 
-function openVehicleModal() {
-  const v = state.vehicle;
-  openModal('Editar Veículo, Odômetro e Alertas', `
-    <form id="vehForm" class="space-y-3 text-sm">
-      <div><label class="text-xs font-semibold">Veículo</label><input id="vName" type="text" required value="${escHtml(v.name)}" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
-      <div class="grid grid-cols-2 gap-2">
-        <div><label class="text-xs font-semibold">Odômetro atual (km)</label><input id="vOdo" type="number" step="0.1" required value="${v.currentOdometer}" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
-        <div><label class="text-xs font-semibold">Custo Uber (R$/km)</label><input id="vCost" type="number" step="0.01" required value="${v.costPerKm}" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
+function openFinishActiveModal() {
+  const a = state.activeTrip;
+  if (!a) return;
+  const isU = a.type === 'uber';
+  openModal('Finalizar chegada', `
+    <form id="finForm" class="space-y-3">
+      <div class="text-xs text-slate-500">Saída: <b>${fmtNum(a.kmStart)} km</b> (${fmtDate(a.date)})</div>
+      <div>
+        <label class="block text-xs font-semibold text-slate-500 mb-1">KM de Chegada</label>
+        <input id="finKmEnd" type="number" step="0.1" min="${a.kmStart + 0.1}" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
       </div>
-      <div><label class="text-xs font-semibold">Aviso Manutenção (km antes de vencer)</label><input id="vAlert" type="number" step="50" min="50" required value="${v.maintAlertKm}" class="w-full mt-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
-      <div class="grid grid-cols-3 gap-2">
-        <div><label class="text-[11px] font-semibold">Abast. 1</label><input id="vF1" type="number" value="${v.fuelAlert1}" class="w-full mt-1 px-2 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
-        <div><label class="text-[11px] font-semibold">Abast. 2</label><input id="vF2" type="number" value="${v.fuelAlert2}" class="w-full mt-1 px-2 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
-        <div><label class="text-[11px] font-semibold">Abast. 3</label><input id="vF3" type="number" value="${v.fuelAlert3}" class="w-full mt-1 px-2 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" /></div>
+      ${isU ? `<div><label class="block text-xs font-semibold text-slate-500 mb-1">Ganho Bruto Uber (R$)</label><input id="finEarn" type="number" step="0.01" min="0" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>` : ''}
+      <div><label class="block text-xs font-semibold text-slate-500 mb-1">Observação</label><input id="finNote" type="text" value="${escHtml(a.note || '')}" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-bold">Salvar chegada</button>
+    </form>
+  `);
+  document.getElementById('finForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const kmEnd = Number(document.getElementById('finKmEnd').value);
+    if (!Number.isFinite(kmEnd) || kmEnd <= a.kmStart) return showToast('KM final deve ser maior que o de saída.', 'error');
+    const km = Number((kmEnd - a.kmStart).toFixed(1));
+    const earnings = isU ? Math.max(0, Number(document.getElementById('finEarn').value) || 0) : 0;
+    const costPerKm = isU ? (Number(a.costPerKm) || Number(state.vehicle.costPerKm) || 0.67) : 0;
+    const cost = isU ? Number((km * costPerKm).toFixed(2)) : 0;
+    const profit = isU ? Number((earnings - cost).toFixed(2)) : 0;
+    state.trips.push({ id: createId('trip'), date: a.date, type: a.type, kmStart: a.kmStart, kmEnd, km, earnings, costPerKm, cost, profit, note: document.getElementById('finNote').value.trim(), kmDiff: a.kmDiff || 0, kmDiffReason: a.kmDiffReason || '' });
+    state.activeTrip = null;
+    recalcCurrentOdometer(state, kmEnd);
+    await persist();
+    closeModal();
+    renderAll();
+    showToast(`Chegada salva: ${fmtNum(km)} km!`);
+  });
+}
+
+function openMaintRuleModal(id = null) {
+  const r = id ? state.maintenanceItems.find(x => x.id === id) : null;
+  openModal(r ? 'Editar Regra' : 'Nova Regra de Manutenção', `
+    <form id="mRuleForm" class="space-y-3">
+      <input id="mrName" required placeholder="Nome (ex.: Troca de óleo)" value="${escHtml(r?.name || '')}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+      <input id="mrCat" placeholder="Categoria (Motor, Freios...)" value="${escHtml(r?.category || 'Geral')}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="text-[11px] text-slate-500">Última troca (KM)</label><input id="mrLastKm" type="number" required value="${r ? r.lastKm : (state.vehicle.currentOdometer || 0)}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+        <div><label class="text-[11px] text-slate-500">Intervalo (KM)</label><input id="mrInt" type="number" required value="${r ? r.intervalKm : 10000}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
       </div>
-      <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white font-semibold">Salvar Alterações</button>
+      <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Salvar</button>
+    </form>
+  `);
+  document.getElementById('mRuleForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rec = { id: r ? r.id : createId('m'), name: document.getElementById('mrName').value.trim(), category: document.getElementById('mrCat').value.trim() || 'Geral', lastKm: Number(document.getElementById('mrLastKm').value), lastDate: r ? r.lastDate : getTodayISO(), intervalKm: Number(document.getElementById('mrInt').value) };
+    if (r) Object.assign(r, rec); else state.maintenanceItems.push(rec);
+    await persist();
+    closeModal();
+    renderAll();
+    showToast('Regra salva!');
+  });
+}
+
+function openCompleteMaintModal(id) {
+  const r = state.maintenanceItems.find(x => x.id === id);
+  if (!r) return;
+  openModal(`Registrar: ${r.name}`, `
+    <form id="cmForm" class="space-y-3">
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="text-[11px] text-slate-500">Data</label><input id="cmDate" type="date" value="${getTodayISO()}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+        <div><label class="text-[11px] text-slate-500">KM</label><input id="cmKm" type="number" required value="${state.vehicle.currentOdometer || r.lastKm}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="text-[11px] text-slate-500">Custo (R$)</label><input id="cmCost" type="number" step="0.01" min="0" value="0" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+        <div><label class="text-[11px] text-slate-500">Oficina / Local</label><input id="cmPlace" type="text" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      </div>
+      <input id="cmNotes" placeholder="Observações (opcional)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+      <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-bold">Confirmar Realizada</button>
+    </form>
+  `);
+  document.getElementById('cmForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const km = Number(document.getElementById('cmKm').value);
+    const date = document.getElementById('cmDate').value || getTodayISO();
+    const cost = Math.max(0, Number(document.getElementById('cmCost').value) || 0);
+    r.lastKm = km;
+    r.lastDate = date;
+    state.serviceHistory.push({ id: createId('srv'), ruleId: r.id, name: r.name, date, km, cost, place: document.getElementById('cmPlace').value.trim(), notes: document.getElementById('cmNotes').value.trim() });
+    recalcCurrentOdometer(state, km);
+    await persist();
+    closeModal();
+    renderAll();
+    showToast('Manutenção registrada!');
+  });
+}
+
+function openVehicleSettingsModal() {
+  openModal('Veículo e Alertas', `
+    <form id="vehForm" class="space-y-3">
+      <div><label class="text-[11px] text-slate-500">Nome do veículo</label><input id="vName" required value="${escHtml(state.vehicle.name || '')}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      <div class="grid grid-cols-2 gap-3">
+        <div><label class="text-[11px] text-slate-500">Odômetro atual (km)</label><input id="vOdo" type="number" step="0.1" required value="${state.vehicle.currentOdometer || 0}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+        <div><label class="text-[11px] text-slate-500">Custo/km Uber (R$)</label><input id="vCpk" type="number" step="0.01" required value="${state.vehicle.costPerKm || 0.67}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      </div>
+      <div><label class="text-[11px] text-slate-500">Alerta de manutenção faltando (km)</label><input id="vAlert" type="number" required value="${state.vehicle.maintAlertKm || 500}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+      <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Salvar</button>
     </form>
   `);
   document.getElementById('vehForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    state.vehicle.name = document.getElementById('vName').value.trim() || 'Meu Veículo';
-    state.vehicle.currentOdometer = Math.max(0, Number(document.getElementById('vOdo').value) || 0);
-    state.vehicle.costPerKm = Math.max(0, Number(document.getElementById('vCost').value) || 0);
-    state.vehicle.maintAlertKm = Math.max(50, Number(document.getElementById('vAlert').value) || 500);
-    state.vehicle.fuelAlert1 = Number(document.getElementById('vF1').value) || 90;
-    state.vehicle.fuelAlert2 = Number(document.getElementById('vF2').value) || 95;
-    state.vehicle.fuelAlert3 = Number(document.getElementById('vF3').value) || 100;
-    await persist(); closeModal(); render(); showToast('Dados do veículo atualizados!');
+    state.vehicle.name = document.getElementById('vName').value.trim();
+    state.vehicle.currentOdometer = Number(document.getElementById('vOdo').value) || 0;
+    state.vehicle.costPerKm = Number(document.getElementById('vCpk').value) || 0.67;
+    state.vehicle.maintAlertKm = Number(document.getElementById('vAlert').value) || 500;
+    await persist();
+    closeModal();
+    renderAll();
+    showToast('Configurações salvas!');
   });
 }
 
-function openEditTripModal(id) {
-  const t = state.trips.find(x => x.id === id);
-  if (!t) return;
-  openModal('Editar Registro de KM', `
-    <form id="etForm" class="space-y-3 text-sm">
-      <select id="etType" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-        <option value="uber" ${t.type === 'uber' ? 'selected' : ''}>Uber / App</option>
-        <option value="pessoal" ${t.type === 'pessoal' ? 'selected' : ''}>Pessoal</option>
-      </select>
-      <input id="etDate" type="date" value="${escHtml(t.date)}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <div class="grid grid-cols-2 gap-2">
-        <input id="etStart" type="number" step="0.1" value="${t.kmStart}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-        <input id="etEnd" type="number" step="0.1" value="${t.kmEnd}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
+function parsePtNum(s) {
+  let v = String(s || '').trim().replace(/\s+/g, '');
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(v)) v = v.replace(/\./g, '').replace(',', '.');
+  else v = v.replace(',', '.');
+  return Number(v);
+}
+
+function openVoiceModal(autoStart = false) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const active = state.activeTrip;
+  openModal('Assistente por Voz / IA', `
+    <div class="space-y-3">
+      <div class="text-center space-y-2">
+        <button type="button" id="vMicBtn" ${SR ? '' : 'disabled'} class="mx-auto w-14 h-14 rounded-full flex items-center justify-center ${SR ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-400'}">
+          <i data-lucide="mic" class="w-6 h-6"></i>
+        </button>
+        <p id="vStatus" class="text-xs text-slate-500">${SR ? 'Toque no microfone e fale em português' : 'Use o microfone do teclado abaixo'}</p>
       </div>
-      <input id="etEarn" type="number" step="0.01" value="${t.earnings || 0}" placeholder="Ganho Uber (R$)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <input id="etNote" type="text" value="${escHtml(t.note || '')}" placeholder="Observação" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white font-semibold">Atualizar KM</button>
-    </form>
+      <div class="flex gap-2">
+        <input id="vInput" placeholder="Ex: iniciar saída uber ${Math.round(state.vehicle.currentOdometer || 271180)}" class="flex-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+        <button type="button" id="vGoBtn" class="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold">OK</button>
+      </div>
+      <div class="flex flex-wrap gap-1.5">
+        <button type="button" data-vs="${active ? `cheguei ${Math.round(active.kmStart + 10)} ganhei 45 reais` : `iniciar saída uber ${Math.round(state.vehicle.currentOdometer || 271180)}`}" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-medium">${active ? 'Finalizar chegada' : 'Iniciar saída Uber'}</button>
+        <button type="button" data-vs="abasteci 75 reais gasolina 5,99 km ${Math.round(state.vehicle.currentOdometer || 271180)}" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-medium">Abasteci R$ 75</button>
+        <button type="button" data-vs="resumo" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-medium">Resumo</button>
+      </div>
+      <div id="vOut" class="hidden"></div>
+    </div>
   `);
-  document.getElementById('etForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const type = document.getElementById('etType').value;
-    const kmStart = Number(document.getElementById('etStart').value);
-    const kmEnd = Number(document.getElementById('etEnd').value);
-    if (kmEnd <= kmStart) { showToast('KM retorno deve ser maior que KM saída.', 'error'); return; }
-    const calc = calcTripValues(type, kmStart, kmEnd, document.getElementById('etEarn').value, state.vehicle.costPerKm);
-    Object.assign(t, { date: document.getElementById('etDate').value, type, kmStart, kmEnd, ...calc, note: document.getElementById('etNote').value.trim(), updatedAt: new Date().toISOString() });
-    recalcCurrentOdometer(state, kmEnd);
-    await persist(); closeModal(); render(); showToast('KM atualizado!');
-  });
-}
-
-function openEditFuelModal(id) {
-  const f = state.fuelLogs.find(x => x.id === id);
-  if (!f) return;
-  openModal('Editar Abastecimento', `
-    <form id="efForm" class="space-y-3 text-sm">
-      <input id="efDate" type="date" value="${escHtml(f.date)}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <input id="efKm" type="number" step="0.1" value="${f.km}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <div class="grid grid-cols-2 gap-2">
-        <input id="efVal" type="number" step="0.01" value="${f.totalValue}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-        <input id="efPrice" type="number" step="0.001" value="${f.pricePerLiter}" required class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      </div>
-      <select id="efType" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-        ${['Gasolina', 'Etanol', 'GNV'].map(ft => `<option ${f.fuelType === ft ? 'selected' : ''}>${ft}</option>`).join('')}
-      </select>
-      <label class="flex items-center gap-2"><input id="efFull" type="checkbox" ${f.fullTank ? 'checked' : ''} /> Tanque cheio</label>
-      <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-semibold">Atualizar Abastecimento</button>
-    </form>
-  `);
-  document.getElementById('efForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const totalValue = Number(document.getElementById('efVal').value);
-    const pricePerLiter = Number(document.getElementById('efPrice').value);
-    const km = Number(document.getElementById('efKm').value);
-    Object.assign(f, {
-      date: document.getElementById('efDate').value,
-      km, totalValue, pricePerLiter,
-      liters: Number((totalValue / pricePerLiter).toFixed(2)),
-      fuelType: document.getElementById('efType').value,
-      fullTank: document.getElementById('efFull').checked,
-      updatedAt: new Date().toISOString()
-    });
-    recalcCurrentOdometer(state, km);
-    await persist(); closeModal(); render(); showToast('Abastecimento atualizado!');
-  });
-}
-
-function openMaintModal(id) {
-  const m = id ? state.maintenanceItems.find(x => x.id === id) : null;
-  openModal(m ? 'Editar Manutenção' : 'Nova Manutenção', `
-    <form id="emForm" class="space-y-3 text-sm">
-      <input id="emName" type="text" required value="${escHtml(m ? m.name : '')}" placeholder="Ex: Troca de óleo e filtro" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      <div class="grid grid-cols-2 gap-2">
-        <select id="emCat" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-          ${['Motor', 'Filtros', 'Freios', 'Pneus', 'Ignição', 'Suspensão', 'Geral'].map(c => `<option ${m && m.category === c ? 'selected' : ''}>${c}</option>`).join('')}
-        </select>
-        <input id="emInt" type="number" step="100" required value="${m ? m.intervalKm : 5000}" placeholder="Intervalo km" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      </div>
-      <div class="grid grid-cols-2 gap-2">
-        <input id="emLastKm" type="number" required value="${m ? m.lastKm : state.vehicle.currentOdometer}" placeholder="Última troca km" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-        <input id="emDate" type="date" value="${escHtml(m ? m.lastDate : getTodayISO())}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-      </div>
-      <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white font-semibold">Salvar Manutenção</button>
-    </form>
-  `);
-  document.getElementById('emForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const data = {
-      id: m ? m.id : createId('maint'),
-      name: document.getElementById('emName').value.trim(),
-      category: document.getElementById('emCat').value,
-      intervalKm: Math.max(100, Number(document.getElementById('emInt').value) || 5000),
-      lastKm: Math.max(0, Number(document.getElementById('emLastKm').value) || 0),
-      lastDate: document.getElementById('emDate').value || getTodayISO(),
-      lastCost: m ? m.lastCost || 0 : 0,
-      notes: m ? m.notes || '' : ''
-    };
-    if (m) Object.assign(m, data); else state.maintenanceItems.push(data);
-    await persist(); closeModal(); render(); showToast('Manutenção salva!');
-  });
-}
-
-function render() {
-  document.getElementById('headerSub').textContent = `${state.vehicle.name} • Odômetro: ${fmtNum(state.vehicle.currentOdometer)} km`;
-  const badge = document.getElementById('dbBadge');
-  if (badge) badge.textContent = `Salvo (${backendName})`;
-
-  document.querySelectorAll('.nav-btn').forEach(b => {
-    const act = b.getAttribute('data-tab') === activeTab;
-    b.className = `nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap ${act ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'}`;
-  });
-
-  const maintList = state.maintenanceItems.map(item => ({ item, ...getMaintenanceStatus(item, state.vehicle.currentOdometer, state.vehicle.maintAlertKm) }));
-  renderBanner(maintList);
-
-  const main = document.getElementById('mainView');
-  if (activeTab === 'dashboard') main.innerHTML = renderDashboard(maintList);
-  else if (activeTab === 'trips') main.innerHTML = renderTrips();
-  else if (activeTab === 'fuel') main.innerHTML = renderFuel();
-  else if (activeTab === 'maintenance') main.innerHTML = renderMaintenance(maintList);
-  else if (activeTab === 'backup') main.innerHTML = renderBackup();
-
-  bindDynamicForms();
   if (window.lucide) window.lucide.createIcons();
-}
+  const inp = document.getElementById('vInput');
+  const out = document.getElementById('vOut');
+  const st = document.getElementById('vStatus');
 
-function bindDynamicForms() {
-  const tf = document.getElementById('tripForm');
-  if (tf) {
-    tf.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const type = document.getElementById('tType').value;
-      const kmStart = Number(document.getElementById('tStart').value);
-      const kmEnd = Number(document.getElementById('tEnd').value);
-      if (kmEnd <= kmStart) { showToast('KM retorno deve ser maior que KM saída.', 'error'); return; }
-      const calc = calcTripValues(type, kmStart, kmEnd, document.getElementById('tEarn').value, state.vehicle.costPerKm);
-      state.trips.push({ id: createId('trip'), date: document.getElementById('tDate').value, type, kmStart, kmEnd, ...calc, note: document.getElementById('tNote').value.trim(), updatedAt: new Date().toISOString() });
-      recalcCurrentOdometer(state, kmEnd);
-      await persist(); render(); showToast('KM salvo!');
-    });
-  }
-  const ff = document.getElementById('fuelForm');
-  if (ff) {
-    const updFuelPrev = () => {
-      const val = Number(document.getElementById('fVal').value) || 0;
-      const price = Number(document.getElementById('fPrice').value) || 0;
-      const km = Number(document.getElementById('fKm').value) || 0;
-      const liters = price > 0 ? val / price : 0;
-      const fc = getFuelCycleInfo(state);
-      const dist = fc.hasFuel && km > fc.last.km ? km - fc.last.km : 0;
-      const refL = document.getElementById('fFull').checked ? liters : (fc.hasFuel ? Number(fc.last.liters) : liters);
-      document.getElementById('prevLiters').textContent = `${fmtNum(liters, 2)} L`;
-      document.getElementById('prevAvg').textContent = (dist > 0 && refL > 0) ? `${fmtNum(dist / refL, 2)} km/L` : '--';
-    };
-    ['fVal', 'fPrice', 'fKm'].forEach(id => document.getElementById(id).addEventListener('input', updFuelPrev));
-    document.getElementById('fFull').addEventListener('change', updFuelPrev);
-    ff.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const km = Number(document.getElementById('fKm').value);
-      const totalValue = Number(document.getElementById('fVal').value);
-      const pricePerLiter = Number(document.getElementById('fPrice').value);
-      const liters = Number((totalValue / pricePerLiter).toFixed(2));
-      state.fuelLogs.push({ id: createId('fuel'), date: document.getElementById('fDate').value, km, totalValue, pricePerLiter, liters, fuelType: document.getElementById('fType').value, payment: 'PIX', station: '', fullTank: document.getElementById('fFull').checked, updatedAt: new Date().toISOString() });
-      recalcCurrentOdometer(state, km);
-      await persist(); render(); showToast('Abastecimento salvo!');
-    });
-  }
-  const imp = document.getElementById('impJson');
-  if (imp) {
-    imp.addEventListener('change', (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const r = new FileReader();
-      r.onload = () => {
-        try {
-          const data = parseJsonBackup(r.result);
-          openConfirmModal('Restaurar Backup?', `Encontrados ${data.trips.length} registros de KM. Substituir dados atuais?`, 'Restaurar', async () => {
-            state = data; applyTheme(state.theme); await persist(); render(); showToast('Backup restaurado!');
-          });
-        } catch (err) { showToast('Arquivo JSON inválido.', 'error'); }
+  const handle = (raw) => {
+    const txt = String(raw || '').toLowerCase().replace(/(\d+)\s+e\s+(\d{1,2})\b/g, '$1.$2').replace(/(\d+)\s+reais/g, 'r$ $1');
+    const kms = [...txt.matchAll(/\b(\d{4,7}(?:[.,]\d)?)\b/g)].map(m => parsePtNum(m[1])).filter(n => n >= 1000);
+    const money = (txt.match(/r\$\s*(\d[\d.,]*)/) || txt.match(/(?:ganhei|valor|total|abasteci|custou)\s*(\d[\d.,]*)/) || [])[1];
+    const moneyNum = money ? parsePtNum(money) : 0;
+    const isPers = /\b(pessoal|mercado|casa)\b/.test(txt) && !/\b(uber|app|99)\b/.test(txt);
+    out.classList.remove('hidden');
+
+    if (/\b(resumo|média|media|vencid)/.test(txt) && !/\b(abasteci|iniciar|cheguei|finalizar)/.test(txt)) {
+      const fc = getFuelCycle();
+      const urg = state.maintenanceItems.map(getMaintStatus).filter(m => m.status !== 'ok').length;
+      out.innerHTML = `<div class="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-xs">Odômetro: <b>${fmtNum(state.vehicle.currentOdometer)} km</b> • ${fc.hasFuel ? `Ciclo: <b>${fmtNum(fc.drivenKm)} km</b>` : 'Sem abastecimento'} • Alertas de manutenção: <b>${urg}</b>.</div>`;
+      return;
+    }
+    if (/\b(abasteci|gasolina|etanol|tanque)/.test(txt)) {
+      const km = kms[kms.length - 1] || state.vehicle.currentOdometer;
+      const pplM = txt.match(/(\d[.,]\d{2})/);
+      const ppl = pplM ? parsePtNum(pplM[1]) : (getLastFuelLog()?.pricePerLiter || 5.99);
+      out.innerHTML = `<form id="vf" class="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 space-y-2 text-xs"><b>Abastecimento detectado</b><div class="grid grid-cols-3 gap-2"><input id="vfk" type="number" value="${km}" class="px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /><input id="vft" type="number" step="0.01" value="${moneyNum || ''}" placeholder="R$" required class="px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /><input id="vfp" type="number" step="0.01" value="${ppl}" class="px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /></div><button class="w-full py-2 rounded-lg bg-emerald-600 text-white font-bold">Confirmar Abastecimento</button></form>`;
+      document.getElementById('vf').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const k = Number(document.getElementById('vfk').value), tot = Number(document.getElementById('vft').value), p = Number(document.getElementById('vfp').value);
+        state.fuelLogs.push({ id: createId('fuel'), date: getTodayISO(), km: k, totalValue: tot, pricePerLiter: p, liters: Number((tot / p).toFixed(2)), fuelType: /etanol/.test(txt) ? 'Etanol' : 'Gasolina', payment: 'PIX', station: '', fullTank: /cheio/.test(txt) });
+        recalcCurrentOdometer(state, k);
+        await persist(); closeModal(); renderAll(); showToast('Abastecimento salvo por voz!');
       };
-      r.readAsText(file);
-    });
-  }
+      return;
+    }
+    if (/\b(cheguei|finalizar|encerrar)/.test(txt) && state.activeTrip) {
+      const a = state.activeTrip;
+      out.innerHTML = `<form id="vfin" class="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 space-y-2 text-xs"><b>Finalizar chegada (saída ${fmtNum(a.kmStart)} km)</b><div class="grid grid-cols-2 gap-2"><input id="vfe" type="number" value="${kms[kms.length - 1] || ''}" placeholder="KM final" required class="px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /><input id="vfg" type="number" step="0.01" value="${moneyNum || 0}" placeholder="Ganho R$" class="px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /></div><button class="w-full py-2 rounded-lg bg-emerald-600 text-white font-bold">Confirmar Chegada</button></form>`;
+      document.getElementById('vfin').onsubmit = async (ev) => {
+        ev.preventDefault();
+        const ke = Number(document.getElementById('vfe').value);
+        if (ke <= a.kmStart) return showToast('KM final inválido.', 'error');
+        const km = Number((ke - a.kmStart).toFixed(1));
+        const earn = a.type === 'uber' ? Number(document.getElementById('vfg').value) || 0 : 0;
+        const cpk = a.type === 'uber' ? (Number(state.vehicle.costPerKm) || 0.67) : 0;
+        const cost = Number((km * cpk).toFixed(2));
+        state.trips.push({ id: createId('trip'), date: a.date, type: a.type, kmStart: a.kmStart, kmEnd: ke, km, earnings: earn, costPerKm: cpk, cost, profit: Number((earn - cost).toFixed(2)), note: a.note || '', kmDiff: a.kmDiff || 0, kmDiffReason: a.kmDiffReason || '' });
+        state.activeTrip = null; recalcCurrentOdometer(state, ke);
+        await persist(); closeModal(); renderAll(); showToast(`Chegada salva: ${fmtNum(km)} km!`);
+      };
+      return;
+    }
+    const ks = kms[0] || state.vehicle.currentOdometer;
+    const type = isPers ? 'pessoal' : 'uber';
+    out.innerHTML = `<form id="vs" class="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 space-y-2 text-xs"><b>Iniciar saída (${type === 'uber' ? 'Uber' : 'Pessoal'})</b><input id="vsk" type="number" value="${ks}" required class="w-full px-2 py-1.5 rounded bg-white dark:bg-slate-900 border" /><button class="w-full py-2 rounded-lg bg-blue-600 text-white font-bold">Confirmar Saída</button></form>`;
+    document.getElementById('vs').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const k = Number(document.getElementById('vsk').value);
+      const now = new Date();
+      state.activeTrip = { id: createId('active'), type, date: getTodayISO(), startTime: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`, kmStart: k, costPerKm: state.vehicle.costPerKm, note: '' };
+      recalcCurrentOdometer(state, k);
+      await persist(); closeModal(); renderAll(); showToast(`Saída iniciada em ${fmtNum(k)} km!`);
+    };
+  };
+
+  document.getElementById('vGoBtn').onclick = () => { if (inp.value.trim()) handle(inp.value); };
+  document.querySelectorAll('[data-vs]').forEach(b => b.onclick = () => { inp.value = b.getAttribute('data-vs'); handle(inp.value); });
+
+  const startMic = () => {
+    if (!SR) return;
+    const rec = new SR();
+    rec.lang = 'pt-BR';
+    rec.onstart = () => { st.textContent = 'Ouvindo... fale agora.'; };
+    rec.onresult = (e) => { const t = e.results[0][0].transcript; inp.value = t; st.textContent = `Você disse: "${t}"`; handle(t); };
+    rec.onerror = () => { st.textContent = 'Não captei áudio. Tente novamente ou digite.'; };
+    rec.start();
+  };
+  const micBtn = document.getElementById('vMicBtn');
+  if (micBtn && SR) micBtn.onclick = startMic;
+  if (autoStart && SR) setTimeout(startMic, 250);
 }
 
-document.addEventListener('click', async (e) => {
-  const tabEl = e.target.closest('[data-tab]');
-  if (tabEl) { activeTab = tabEl.getAttribute('data-tab'); render(); return; }
-  const actEl = e.target.closest('[data-action]');
-  if (!actEl) return;
-  const action = actEl.getAttribute('data-action');
-  const id = actEl.getAttribute('data-id');
+function bindEvents() {
+  document.body.addEventListener('click', async (e) => {
+    const tabBtn = e.target.closest('[data-tab]');
+    if (tabBtn) return switchTab(tabBtn.getAttribute('data-tab'));
+    const el = e.target.closest('[data-action]');
+    if (!el) {
+      if (e.target.id === 'modalBackdrop') closeModal();
+      return;
+    }
+    const act = el.getAttribute('data-action');
+    const id = el.getAttribute('data-id');
 
-  if (action === 'toggle-theme') {
-    state.theme = state.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(state.theme); await persist();
-  } else if (action === 'close-modal') closeModal();
-  else if (action === 'edit-vehicle') openVehicleModal();
-  else if (action === 'edit-trip') openEditTripModal(id);
-  else if (action === 'del-trip') {
-    state.trips = state.trips.filter(t => t.id !== id);
-    await persist(); render(); showToast('Registro excluído.');
-  } else if (action === 'edit-fuel') openEditFuelModal(id);
-  else if (action === 'del-fuel') {
-    state.fuelLogs = state.fuelLogs.filter(f => f.id !== id);
-    await persist(); render(); showToast('Abastecimento excluído.');
-  } else if (action === 'new-maint') openMaintModal(null);
-  else if (action === 'edit-maint') openMaintModal(id);
-  else if (action === 'del-maint') {
-    const item = state.maintenanceItems.find(m => m.id === id);
-    if (!item) return;
-    openConfirmModal('Excluir manutenção?', `Remover "${item.name}" da lista preventiva?`, 'Excluir', async () => {
-      state.maintenanceItems = state.maintenanceItems.filter(m => m.id !== id);
-      await persist(); render(); showToast('Manutenção excluída.');
-    });
-  }
-  else if (action === 'done-maint') {
-    const item = state.maintenanceItems.find(m => m.id === id);
-    if (!item) return;
-    item.lastKm = state.vehicle.currentOdometer;
-    item.lastDate = getTodayISO();
-    await persist(); render(); showToast(`"${item.name}" atualizada para ${fmtNum(item.lastKm)} km!`);
-  } else if (action === 'exp-json') { exportJsonBackup(state); showToast('Backup JSON baixado!'); }
-  else if (action === 'exp-csv-trips') { exportTripsCsv(state.trips); showToast('CSV KM exportado!'); }
-  else if (action === 'exp-csv-maint') { exportMaintenanceCsv(state.maintenanceItems, state.vehicle.currentOdometer, state.vehicle.maintAlertKm); showToast('CSV Manutenção exportado!'); }
-});
+    if (act === 'toggle-theme') { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(state.theme); await persist(false); }
+    else if (act === 'close-modal') closeModal();
+    else if (act === 'open-voice') openVoiceModal(false);
+    else if (act === 'go-maintenance') switchTab('maintenance');
+    else if (act === 'go-fuel') switchTab('fuel');
+    else if (act === 'go-trips') switchTab('trips');
+    else if (act === 'set-trip-mode') { document.getElementById('tripMode').value = el.getAttribute('data-mode'); syncTripUI(); }
+    else if (act === 'set-trip-type') { document.getElementById('tripType').value = el.getAttribute('data-type'); syncTripUI(); }
+    else if (act === 'cancel-trip-edit') resetTripForm('uber');
+    else if (act === 'finish-active') openFinishActiveModal();
+    else if (act === 'cancel-active') openConfirmModal('Cancelar saída?', 'A saída em andamento será descartada.', 'Cancelar saída', async () => { state.activeTrip = null; await persist(); renderAll(); });
+    else if (act === 'edit-trip') {
+      const t = state.trips.find(x => x.id === id); if (!t) return;
+      document.getElementById('tripEditId').value = t.id;
+      document.getElementById('tripMode').value = 'complete';
+      document.getElementById('tripType').value = t.type;
+      document.getElementById('tripFormTitle').textContent = 'Editar Registro de KM';
+      document.getElementById('tripCancelEditBtn').classList.remove('hidden');
+      document.getElementById('tripDate').value = t.date;
+      document.getElementById('tripKmStart').value = t.kmStart;
+      document.getElementById('tripKmEnd').value = t.kmEnd;
+      document.getElementById('tripEarnings').value = t.earnings || '';
+      document.getElementById('tripCostPerKm').value = t.costPerKm || state.vehicle.costPerKm;
+      document.getElementById('tripNote').value = t.note || '';
+      syncTripUI(); window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    else if (act === 'delete-trip') openConfirmModal('Excluir registro?', 'Remover este trecho do histórico?', 'Excluir', async () => { state.trips = state.trips.filter(x => x.id !== id); await persist(); renderAll(); showToast('Excluído!'); });
+    else if (act === 'cancel-fuel-edit') resetFuelForm();
+    else if (act === 'edit-fuel') {
+      const f = state.fuelLogs.find(x => x.id === id); if (!f) return;
+      document.getElementById('fuelEditId').value = f.id;
+      document.getElementById('fuelFormTitle').textContent = 'Editar Abastecimento';
+      document.getElementById('fuelSubmitBtn').textContent = 'Atualizar';
+      document.getElementById('fuelCancelEditBtn').classList.remove('hidden');
+      document.getElementById('fuelDate').value = f.date;
+      document.getElementById('fuelKm').value = f.km;
+      document.getElementById('fuelTotal').value = f.totalValue;
+      document.getElementById('fuelPrice').value = f.pricePerLiter;
+      document.getElementById('fuelType').value = f.fuelType;
+      document.getElementById('fuelPayment').value = f.payment;
+      document.getElementById('fuelStation').value = f.station || '';
+      document.getElementById('fuelFullTank').checked = Boolean(f.fullTank);
+      updateFuelPreview(); window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    else if (act === 'delete-fuel') openConfirmModal('Excluir abastecimento?', 'Remover este registro?', 'Excluir', async () => { state.fuelLogs = state.fuelLogs.filter(x => x.id !== id); await persist(); renderAll(); showToast('Excluído!'); });
+    else if (act === 'new-maint') openMaintRuleModal(null);
+    else if (act === 'edit-maint') openMaintRuleModal(id);
+    else if (act === 'complete-maint') openCompleteMaintModal(id);
+    else if (act === 'delete-maint') openConfirmModal('Excluir regra?', 'Remover esta regra de manutenção?', 'Excluir', async () => { state.maintenanceItems = state.maintenanceItems.filter(x => x.id !== id); await persist(); renderAll(); showToast('Excluído!'); });
+    else if (act === 'delete-history') openConfirmModal('Excluir serviço?', 'Remover do histórico?', 'Excluir', async () => { state.serviceHistory = state.serviceHistory.filter(x => x.id !== id); await persist(); renderAll(); showToast('Excluído!'); });
+    else if (act === 'open-vehicle-settings') openVehicleSettingsModal();
+    else if (act === 'export-json') { exportJsonBackup(state); showToast('Backup JSON baixado!'); }
+    else if (act === 'export-trips-csv') { exportTripsCsv(state.trips); showToast('CSV de viagens baixado!'); }
+    else if (act === 'export-maint-csv') { exportMaintenanceCsv(state.maintenanceItems, state.serviceHistory); showToast('CSV de manutenções baixado!'); }
+    else if (act === 'cloud-push') {
+      try { await cloudPushState(state); showToast('Dados enviados para a nuvem!'); }
+      catch (err) { showToast(err.message || 'Erro ao enviar.', 'error'); }
+    }
+    else if (act === 'cloud-pull') {
+      try {
+        const remote = await cloudPullState();
+        if (remote) {
+          state = ensureStateShape(remote.payload || remote);
+          await persist(false);
+          renderAll();
+          showToast('Dados atualizados da nuvem!');
+        } else { showToast('Nenhum dado na nuvem ainda.'); }
+      } catch (err) { showToast(err.message || 'Erro ao baixar.', 'error'); }
+    }
+    else if (act === 'cloud-logout') { cloudSignOut(); updateBadges(); showToast('Desconectado da nuvem.'); }
+  });
 
-async function boot() {
-  const res = await loadLocalState();
-  state = res.state;
-  backendName = res.backend;
-  applyTheme(state.theme);
-  render();
+  document.getElementById('tripKmStart').addEventListener('input', updateKmStartHint);
+  document.getElementById('tripFilter').addEventListener('change', renderAll);
+  ['fuelTotal', 'fuelPrice', 'fuelKm'].forEach(i => document.getElementById(i).addEventListener('input', updateFuelPreview));
+
+  document.getElementById('tripForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const editId = document.getElementById('tripEditId').value;
+    const mode = document.getElementById('tripMode').value;
+    const type = document.getElementById('tripType').value;
+    const date = document.getElementById('tripDate').value || getTodayISO();
+    const kmStart = Number(document.getElementById('tripKmStart').value);
+    const lastKm = Number(state.vehicle.currentOdometer) || 0;
+
+    if (!editId && mode === 'start') {
+      const startNow = async (diff = 0, reason = '') => {
+        const now = new Date();
+        state.activeTrip = { id: createId('active'), type, date, startTime: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`, kmStart, costPerKm: state.vehicle.costPerKm, note: document.getElementById('tripNote').value.trim(), kmDiff: diff, kmDiffReason: reason };
+        recalcCurrentOdometer(state, kmStart);
+        await persist(); resetTripForm(type); renderAll(); showToast(`Saída iniciada em ${fmtNum(kmStart)} km!`);
+      };
+      if (lastKm > 0 && kmStart !== lastKm) {
+        return openConfirmKmDiffModal({ lastKm, kmStart, label: 'Confirmar e iniciar', onConfirm: startNow });
+      }
+      return startNow(0, '');
+    }
+
+    const kmEnd = Number(document.getElementById('tripKmEnd').value);
+    if (!Number.isFinite(kmEnd) || kmEnd <= kmStart) return showToast('KM Chegada deve ser maior que KM Saída.', 'error');
+    const saveNow = async (diff = 0, reason = '') => {
+      const km = Number((kmEnd - kmStart).toFixed(1));
+      const earnings = type === 'uber' ? Math.max(0, Number(document.getElementById('tripEarnings').value) || 0) : 0;
+      const costPerKm = type === 'uber' ? (Number(document.getElementById('tripCostPerKm').value) || state.vehicle.costPerKm || 0.67) : 0;
+      const cost = type === 'uber' ? Number((km * costPerKm).toFixed(2)) : 0;
+      const profit = type === 'uber' ? Number((earnings - cost).toFixed(2)) : 0;
+      const existing = editId ? state.trips.find(t => t.id === editId) : null;
+      const rec = { id: editId || createId('trip'), date, type, kmStart, kmEnd, km, earnings, costPerKm, cost, profit, note: document.getElementById('tripNote').value.trim(), kmDiff: existing ? (existing.kmDiff || 0) : diff, kmDiffReason: existing ? (existing.kmDiffReason || '') : reason };
+      if (editId) { const i = state.trips.findIndex(t => t.id === editId); if (i >= 0) state.trips[i] = rec; } else state.trips.push(rec);
+      recalcCurrentOdometer(state, kmEnd);
+      await persist(); resetTripForm(type); renderAll(); showToast(editId ? 'Atualizado!' : 'KM registrado!');
+    };
+    if (!editId && lastKm > 0 && kmStart !== lastKm) {
+      return openConfirmKmDiffModal({ lastKm, kmStart, label: 'Confirmar e salvar', onConfirm: saveNow });
+    }
+    await saveNow(0, '');
+  });
+
+  document.getElementById('fuelForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const editId = document.getElementById('fuelEditId').value;
+    const km = Number(document.getElementById('fuelKm').value);
+    const totalValue = Number(document.getElementById('fuelTotal').value);
+    const pricePerLiter = Number(document.getElementById('fuelPrice').value);
+    const rec = { id: editId || createId('fuel'), date: document.getElementById('fuelDate').value || getTodayISO(), km, totalValue, pricePerLiter, liters: Number((totalValue / pricePerLiter).toFixed(2)), fuelType: document.getElementById('fuelType').value, payment: document.getElementById('fuelPayment').value, station: document.getElementById('fuelStation').value.trim(), fullTank: document.getElementById('fuelFullTank').checked };
+    if (editId) { const i = state.fuelLogs.findIndex(f => f.id === editId); if (i >= 0) state.fuelLogs[i] = rec; } else state.fuelLogs.push(rec);
+    recalcCurrentOdometer(state, km);
+    await persist(); resetFuelForm(); renderAll(); showToast(editId ? 'Abastecimento atualizado!' : 'Abastecimento salvo!');
+  });
+
+  document.getElementById('cloudLoginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = document.getElementById('cloudEmail').value.trim();
+    const password = document.getElementById('cloudPassword').value;
+    try {
+      await cloudSignIn(APP_CONFIG.supabase.url, APP_CONFIG.supabase.anonKey, email, password);
+      const remote = await cloudPullState().catch(() => null);
+      if (remote && (remote.payload || remote.vehicle)) {
+        state = ensureStateShape(remote.payload || remote);
+        await persist(false);
+        showToast('Conectado e dados baixados da nuvem!');
+      } else {
+        await cloudPushState(state);
+        showToast('Conectado! Seus dados locais foram enviados.');
+      }
+      renderAll();
+    } catch (err) {
+      showToast(err.message || 'Falha no login Supabase.', 'error');
+    }
+  });
+
+  document.getElementById('importJsonInput').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    try {
+      const parsed = await parseJsonBackup(file);
+      state = ensureStateShape(parsed);
+      await persist(); renderAll(); showToast('Backup restaurado!');
+    } catch { showToast('Arquivo JSON inválido.', 'error'); }
+    e.target.value = '';
+  });
+
+  window.addEventListener('online', () => {
+    if (getCloudSession()) cloudPushState(state).catch(() => {});
+  });
+}
+
+async function init() {
+  const loaded = await loadLocalState();
+  state = ensureStateShape(loaded?.state || loaded);
+  backendName = loaded?.backend || 'IndexedDB';
+  applyTheme(state.theme || 'dark');
+  bindEvents();
+  resetTripForm('uber');
+  resetFuelForm();
+  switchTab('dashboard');
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
+  if (getCloudSession() && navigator.onLine) {
+    cloudPullState().then(r => {
+      if (r && (r.payload || r.vehicle)) {
+        state = ensureStateShape(r.payload || r);
+        saveLocalState(state);
+        renderAll();
+      }
+    }).catch(() => {});
+  }
+  if (new URLSearchParams(location.search).get('voz') === '1') {
+    setTimeout(() => openVoiceModal(true), 350);
+  }
 }
 
-boot();
+init();

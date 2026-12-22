@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#2563eb" />
   <title>AutoControl Pro — KM Uber, Pessoal e Manutenção</title>
   <link rel="manifest" href="./manifest.json" />
@@ -13,10 +13,19 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script>tailwind.config = { darkMode: 'class' };</script>
+  <style>
+    button, a, select, input, textarea { -webkit-tap-highlight-color: transparent; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    .tab-view { display: none; }
+    .tab-view.active { display: block; }
+  </style>
 </head>
 <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 min-h-screen antialiased">
-  <div id="app" class="max-w-6xl mx-auto p-4 pb-24 space-y-4">
-    <header class="flex items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
+  <div id="app" class="max-w-5xl mx-auto p-3.5 sm:p-5 pb-28 space-y-4">
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 sm:p-4 shadow-sm">
       <div class="flex items-center gap-3 min-w-0">
         <img src="./icons/icon-192.png" alt="AutoControl" class="w-10 h-10 rounded-xl shrink-0" />
         <div class="min-w-0">
@@ -25,7 +34,7 @@
         </div>
       </div>
       <div class="flex items-center gap-2 shrink-0">
-        <span id="dbBadge" class="hidden sm:inline-flex px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">Local</span>
+        <span id="dbBadge" class="inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap">Local</span>
         <button type="button" data-action="toggle-theme" class="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800" title="Alternar tema">
           <i data-lucide="moon" class="w-4 h-4 dark:hidden"></i>
           <i data-lucide="sun" class="w-4 h-4 hidden dark:block"></i>
@@ -33,29 +42,265 @@
       </div>
     </header>
 
+    <!-- Global Alert Banner -->
     <div id="alertBanner" class="hidden"></div>
 
+    <!-- Active Trip Banner -->
+    <div id="activeTripBanner" class="hidden"></div>
+
+    <!-- Navigation -->
     <nav class="flex gap-2 overflow-x-auto no-scrollbar pb-1">
-      <button type="button" data-tab="dashboard" class="nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Painel</button>
-      <button type="button" data-tab="trips" class="nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Uber &amp; Pessoal</button>
-      <button type="button" data-tab="fuel" class="nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Abastecimento</button>
-      <button type="button" data-tab="maintenance" class="nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Manutenção</button>
-      <button type="button" data-tab="backup" class="nav-btn px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Backup</button>
+      <button type="button" data-tab="dashboard" class="nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Painel</button>
+      <button type="button" data-tab="trips" class="nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Uber &amp; Pessoal</button>
+      <button type="button" data-tab="fuel" class="nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Abastecimento</button>
+      <button type="button" data-tab="maintenance" class="nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Manutenção</button>
+      <button type="button" data-tab="backup" class="nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap">Nuvem &amp; Backup</button>
     </nav>
 
-    <main id="mainView" class="space-y-4"></main>
+    <!-- TAB: DASHBOARD -->
+    <section id="tab-dashboard" class="tab-view active space-y-4">
+      <div id="dashKpis" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="font-bold text-sm sm:text-base">Próximas Manutenções (alerta ≤ 500 km)</h2>
+            <button type="button" data-action="go-maintenance" class="text-xs font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">Gerenciar</button>
+          </div>
+          <div id="dashMaintList" class="space-y-2.5"></div>
+        </div>
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 class="font-bold text-sm sm:text-base">Desde o último abastecimento</h2>
+            <button type="button" data-action="go-fuel" class="text-xs font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">Abastecer</button>
+          </div>
+          <div id="dashFuelCard" class="space-y-3"></div>
+        </div>
+      </div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="font-bold text-sm sm:text-base">Últimos Registros de KM</h2>
+          <button type="button" data-action="go-trips" class="text-xs font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">Ver todos</button>
+        </div>
+        <div id="dashRecentTrips" class="space-y-2"></div>
+      </div>
+    </section>
+
+    <!-- TAB: TRIPS -->
+    <section id="tab-trips" class="tab-view space-y-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
+        <h2 id="tripFormTitle" class="font-bold text-sm sm:text-base mb-3">Novo Registro de KM</h2>
+        <form id="tripForm" class="space-y-3">
+          <input type="hidden" id="tripEditId" />
+          <input type="hidden" id="tripMode" value="start" />
+          <input type="hidden" id="tripType" value="uber" />
+
+          <div id="tripModeWrap" class="grid grid-cols-2 gap-2">
+            <button type="button" id="tripModeStartBtn" data-action="set-trip-mode" data-mode="start" class="py-2 rounded-xl text-xs font-semibold border">1. Iniciar saída</button>
+            <button type="button" id="tripModeCompleteBtn" data-action="set-trip-mode" data-mode="complete" class="py-2 rounded-xl text-xs font-semibold border">Saída + Chegada</button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" id="tripTypeUberBtn" data-action="set-trip-type" data-type="uber" class="py-2 rounded-xl text-xs sm:text-sm font-semibold border">Uber / App</button>
+            <button type="button" id="tripTypePersonalBtn" data-action="set-trip-type" data-type="pessoal" class="py-2 rounded-xl text-xs sm:text-sm font-semibold border">Pessoal</button>
+          </div>
+
+          <div>
+            <label for="tripDate" class="block text-xs font-semibold text-slate-500 mb-1">Data</label>
+            <input id="tripDate" type="date" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+          </div>
+
+          <div id="tripKmGrid" class="grid grid-cols-1 gap-3">
+            <div>
+              <label for="tripKmStart" class="block text-xs font-semibold text-slate-500 mb-1">KM Saída</label>
+              <input id="tripKmStart" type="number" step="0.1" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+              <p id="tripKmStartHint" class="text-[11px] text-slate-500 mt-1"></p>
+            </div>
+            <div id="tripKmEndWrap" class="hidden">
+              <label for="tripKmEnd" class="block text-xs font-semibold text-slate-500 mb-1">KM Chegada</label>
+              <input id="tripKmEnd" type="number" step="0.1" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+          </div>
+
+          <div id="tripUberFields" class="hidden grid grid-cols-2 gap-3">
+            <div>
+              <label for="tripEarnings" class="block text-xs font-semibold text-slate-500 mb-1">Ganho Bruto (R$)</label>
+              <input id="tripEarnings" type="number" step="0.01" min="0" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+            <div>
+              <label for="tripCostPerKm" class="block text-xs font-semibold text-slate-500 mb-1">Custo/km (R$)</label>
+              <input id="tripCostPerKm" type="number" step="0.01" min="0" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+          </div>
+
+          <div>
+            <label for="tripNote" class="block text-xs font-semibold text-slate-500 mb-1">Observação / Trajeto</label>
+            <input id="tripNote" type="text" placeholder="Ex: Turno tarde / ida ao mercado" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+          </div>
+
+          <div class="flex gap-2">
+            <button type="submit" id="tripSubmitBtn" class="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold">Iniciar saída</button>
+            <button type="button" id="tripCancelEditBtn" data-action="cancel-trip-edit" class="hidden px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold">Cancelar</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h2 class="font-bold text-sm sm:text-base">Histórico de KM (Uber &amp; Pessoal)</h2>
+            <p id="tripsSummary" class="text-xs text-slate-500">0 registros</p>
+          </div>
+          <select id="tripFilter" class="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold">
+            <option value="all">Todos</option>
+            <option value="uber">Uber / App</option>
+            <option value="pessoal">Pessoal</option>
+          </select>
+        </div>
+        <div id="tripsList" class="space-y-2.5"></div>
+      </div>
+    </section>
+
+    <!-- TAB: FUEL -->
+    <section id="tab-fuel" class="tab-view space-y-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
+        <h2 id="fuelFormTitle" class="font-bold text-sm sm:text-base mb-3">Registrar Abastecimento</h2>
+        <form id="fuelForm" class="space-y-3">
+          <input type="hidden" id="fuelEditId" />
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="fuelDate" class="block text-xs font-semibold text-slate-500 mb-1">Data</label>
+              <input id="fuelDate" type="date" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+            <div>
+              <label for="fuelKm" class="block text-xs font-semibold text-slate-500 mb-1">KM no Painel</label>
+              <input id="fuelKm" type="number" step="0.1" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+            <div>
+              <label for="fuelTotal" class="block text-xs font-semibold text-slate-500 mb-1">Total Pago (R$)</label>
+              <input id="fuelTotal" type="number" step="0.01" min="0.01" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+            <div>
+              <label for="fuelPrice" class="block text-xs font-semibold text-slate-500 mb-1">Preço/L (R$)</label>
+              <input id="fuelPrice" type="number" step="0.01" min="0.01" required class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            </div>
+            <div>
+              <label for="fuelType" class="block text-xs font-semibold text-slate-500 mb-1">Combustível</label>
+              <select id="fuelType" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm">
+                <option value="Gasolina">Gasolina</option>
+                <option value="Gasolina Aditivada">Gasolina Aditivada</option>
+                <option value="Etanol">Etanol</option>
+              </select>
+            </div>
+            <div>
+              <label for="fuelPayment" class="block text-xs font-semibold text-slate-500 mb-1">Pagamento</label>
+              <select id="fuelPayment" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm">
+                <option value="PIX">PIX</option>
+                <option value="Cartão Débito">Cartão Débito</option>
+                <option value="Cartão Crédito">Cartão Crédito</option>
+                <option value="Dinheiro">Dinheiro</option>
+              </select>
+            </div>
+          </div>
+          <input id="fuelStation" type="text" placeholder="Posto (opcional)" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+          <label class="flex items-center gap-2 text-xs font-medium">
+            <input id="fuelFullTank" type="checkbox" class="rounded" />
+            Tanque cheio (permite cálculo exato de km/L)
+          </label>
+          <div id="fuelPreview" class="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs flex justify-between tabular-nums">
+            <span>Litros: <b id="prevLiters">0,00 L</b></span>
+            <span>Média prévia: <b id="prevAvg">—</b></span>
+          </div>
+          <div class="flex gap-2">
+            <button type="submit" id="fuelSubmitBtn" class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold">Salvar Abastecimento</button>
+            <button type="button" id="fuelCancelEditBtn" data-action="cancel-fuel-edit" class="hidden px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold">Cancelar</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <h2 class="font-bold text-sm sm:text-base">Histórico de Abastecimentos</h2>
+        <div id="fuelList" class="space-y-2.5"></div>
+      </div>
+    </section>
+
+    <!-- TAB: MAINTENANCE -->
+    <section id="tab-maintenance" class="tab-view space-y-4">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="font-bold text-base">Manutenção Preventiva</h2>
+        <button type="button" data-action="new-maint" class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">+ Nova Regra</button>
+      </div>
+      <div id="maintGrid" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <h2 class="font-bold text-sm sm:text-base">Histórico de Serviços Realizados</h2>
+        <div id="serviceHistoryList" class="space-y-2.5"></div>
+      </div>
+    </section>
+
+    <!-- TAB: CLOUD & BACKUP -->
+    <section id="tab-backup" class="tab-view space-y-4">
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="font-bold text-sm sm:text-base">Sincronização na Nuvem (Supabase)</h2>
+            <p id="cloudStatusText" class="text-xs text-slate-500">Desconectado — dados salvos só neste aparelho.</p>
+          </div>
+          <span id="cloudBadge" class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 whitespace-nowrap">Offline</span>
+        </div>
+
+        <form id="cloudLoginForm" class="space-y-3">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input id="cloudEmail" type="email" required placeholder="Seu e-mail" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+            <input id="cloudPassword" type="password" required placeholder="Sua senha" class="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
+          </div>
+          <button type="submit" class="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold">Entrar e Sincronizar</button>
+        </form>
+
+        <div id="cloudActions" class="hidden flex flex-wrap gap-2">
+          <button type="button" data-action="cloud-pull" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">Baixar da nuvem</button>
+          <button type="button" data-action="cloud-push" class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">Enviar para nuvem</button>
+          <button type="button" data-action="cloud-logout" class="px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-bold">Sair da conta</button>
+        </div>
+      </div>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <h2 class="font-bold text-sm sm:text-base">Veículo &amp; Alertas</h2>
+        <button type="button" data-action="open-vehicle-settings" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold">Editar veículo, odômetro e alertas</button>
+      </div>
+
+      <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+        <h2 class="font-bold text-sm sm:text-base">Backup Manual (Recomendado)</h2>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" data-action="export-json" class="px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold">Exportar JSON</button>
+          <button type="button" data-action="export-trips-csv" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold">CSV Viagens</button>
+          <button type="button" data-action="export-maint-csv" class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold">CSV Manutenções</button>
+          <label class="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer">
+            Importar JSON
+            <input id="importJsonInput" type="file" accept=".json" class="hidden" />
+          </label>
+        </div>
+      </div>
+    </section>
   </div>
 
-  <div id="modalBackdrop" class="hidden fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto p-5">
-      <div class="flex items-center justify-between mb-4">
-        <h3 id="modalTitle" class="font-bold text-base">Modal</h3>
-        <button type="button" data-action="close-modal" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><i data-lucide="x" class="w-4 h-4"></i></button>
+  <!-- Floating Voice / IA Button -->
+  <button type="button" data-action="open-voice" title="Registrar por voz"
+    class="fixed right-4 bottom-5 z-40 flex items-center gap-2 px-4 py-3 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-lg border border-blue-500 active:scale-95">
+    <i data-lucide="mic" class="w-5 h-5"></i>
+    <span class="text-xs font-bold">Voz / IA</span>
+  </button>
+
+  <!-- Modal -->
+  <div id="modalBackdrop" class="hidden fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-3">
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-xl">
+      <div class="flex items-center justify-between gap-2">
+        <h3 id="modalTitle" class="font-bold text-base"></h3>
+        <button type="button" data-action="close-modal" class="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
       </div>
       <div id="modalBody"></div>
     </div>
   </div>
 
+  <!-- Toast -->
   <div id="toastContainer" class="fixed top-4 right-4 z-[60] space-y-2 max-w-xs w-full pointer-events-none"></div>
 
   <script type="module" src="./js/app.js"></script>

@@ -14,7 +14,7 @@ export const APP_CONFIG = {
   },
   // Preencheremos na Etapa 6 (Supabase)
   supabase: {
-    url: '',
-    anonKey: ''
+    url: 'https://tjyaasqgzccmfjdhibvj.supabase.co',
+    anonKey: 'sb_publishable_5MVNDodj69WyE7A1oTwVkg_3BiU16vr'
   }
 };

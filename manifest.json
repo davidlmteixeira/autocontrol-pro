@@ -11,5 +11,14 @@
   "icons": [
     { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
     { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "Registrar por voz",
+      "short_name": "Voz / IA",
+      "description": "Abrir direto no assistente de voz para registrar KM, abastecimento ou manutenção",
+      "url": "./index.html?voz=1",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
   ]
 }
