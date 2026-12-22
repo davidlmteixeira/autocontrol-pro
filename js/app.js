@@ -158,7 +158,11 @@ function switchTab(tab) {
   if (t) t.classList.add('active');
   document.querySelectorAll('.nav-btn').forEach(btn => {
     const act = btn.getAttribute('data-tab') === tab;
-    btn.className = `nav-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap ${act ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'}`;
+    btn.className = `nav-btn px-3.5 py-2 rounded-xl text-sm font-semibold whitespace-nowrap ${act ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'}`;
+  });
+  document.querySelectorAll('.mob-nav-btn').forEach(btn => {
+    const act = btn.getAttribute('data-tab') === tab;
+    btn.className = `mob-nav-btn flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl text-[10px] font-semibold transition-colors ${act ? 'text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/60' : 'text-slate-500 dark:text-slate-400'}`;
   });
   renderAll();
 }
