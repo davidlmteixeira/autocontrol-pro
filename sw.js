@@ -1,4 +1,4 @@
-const CACHE_NAME = 'autocontrol-pro-v5';
+const CACHE_NAME = 'autocontrol-pro-v6';
 const ASSETS = [
   './',
   './index.html',

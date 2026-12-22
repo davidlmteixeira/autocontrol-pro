@@ -115,13 +115,13 @@ function updateBadges() {
   const cText = document.getElementById('cloudStatusText');
   const loginForm = document.getElementById('cloudLoginForm');
   const actions = document.getElementById('cloudActions');
-  if (session && session.access_token) {
+  if (session && session.accessToken) {
     if (dbBadge) dbBadge.textContent = 'Nuvem ✓';
     if (cBadge) {
       cBadge.textContent = 'Conectado';
       cBadge.className = 'px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 whitespace-nowrap';
     }
-    if (cText) cText.textContent = `Conectado como ${session.user?.email || 'usuário'}`;
+    if (cText) cText.textContent = `Conectado como ${session.email || 'usuário'}`;
     if (loginForm) loginForm.classList.add('hidden');
     if (actions) actions.classList.remove('hidden');
   } else {
@@ -807,17 +807,19 @@ function bindEvents() {
     else if (act === 'export-trips-csv') { exportTripsCsv(state.trips); showToast('CSV de viagens baixado!'); }
     else if (act === 'export-maint-csv') { exportMaintenanceCsv(state.maintenanceItems, state.serviceHistory); showToast('CSV de manutenções baixado!'); }
     else if (act === 'cloud-push') {
-      try { await cloudPushState(state); showToast('Dados enviados para a nuvem!'); }
+      try { const res = await cloudPushState(state); if (res && !res.ok) throw new Error(res.reason); showToast('Dados enviados para a nuvem!'); }
       catch (err) { showToast(err.message || 'Erro ao enviar.', 'error'); }
     }
     else if (act === 'cloud-pull') {
       try {
         const remote = await cloudPullState();
-        if (remote) {
-          state = ensureStateShape(remote.payload || remote);
+        if (remote && remote.ok && remote.data) {
+          state = ensureStateShape(remote.data);
           await persist(false);
           renderAll();
           showToast('Dados atualizados da nuvem!');
+        } else if (remote && !remote.ok) {
+          showToast(`Erro ao baixar: ${remote.reason}`, 'error');
         } else { showToast('Nenhum dado na nuvem ainda.'); }
       } catch (err) { showToast(err.message || 'Erro ao baixar.', 'error'); }
     }
@@ -889,8 +891,8 @@ function bindEvents() {
     try {
       await cloudSignIn(APP_CONFIG.supabase.url, APP_CONFIG.supabase.anonKey, email, password);
       const remote = await cloudPullState().catch(() => null);
-      if (remote && (remote.payload || remote.vehicle)) {
-        state = ensureStateShape(remote.payload || remote);
+      if (remote && remote.ok && remote.data) {
+        state = ensureStateShape(remote.data);
         await persist(false);
         showToast('Conectado e dados baixados da nuvem!');
       } else {
@@ -932,8 +934,8 @@ async function init() {
   }
   if (getCloudSession() && navigator.onLine) {
     cloudPullState().then(r => {
-      if (r && (r.payload || r.vehicle)) {
-        state = ensureStateShape(r.payload || r);
+      if (r && r.ok && r.data) {
+        state = ensureStateShape(r.data);
         saveLocalState(state);
         renderAll();
       }
