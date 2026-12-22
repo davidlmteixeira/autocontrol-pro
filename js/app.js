@@ -485,7 +485,8 @@ function renderAll() {
           <div>Última: ${fmtNum(m.item.lastKm)} km (${fmtDate(m.item.lastDate)}) • a cada ${fmtNum(m.item.intervalKm)} km</div>
           ${(() => {
             const lastSrv = [...state.serviceHistory].filter(x => x.ruleId === m.item.id).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
-            return lastSrv ? `<div>Último valor: <b class="text-emerald-600 dark:text-emerald-400">${fmtBRL(lastSrv.cost)}</b>${lastSrv.place ? ` (${escHtml(lastSrv.place)})` : ''}</div>` : '';
+            if (lastSrv) return `<div>Último valor: <b class="text-emerald-600 dark:text-emerald-400">${fmtBRL(lastSrv.cost)}</b>${lastSrv.place ? ` (${escHtml(lastSrv.place)})` : ''}</div>`;
+            return Number(m.item.estimatedCost) > 0 ? `<div>Valor estimado: <b class="text-blue-600 dark:text-blue-400">${fmtBRL(m.item.estimatedCost)}</b></div>` : '';
           })()}
           <div class="font-bold text-slate-800 dark:text-slate-100">Vence em ${fmtNum(m.nextDueKm)} km • ${m.remainingKm <= 0 ? `Atrasado ${fmtNum(Math.abs(m.remainingKm))} km` : `Faltam ${fmtNum(m.remainingKm)} km`}</div>
         </div>
@@ -591,12 +592,13 @@ function openMaintRuleModal(id = null) {
         <div><label class="text-[11px] text-slate-500">Última troca (KM)</label><input id="mrLastKm" type="number" required value="${r ? r.lastKm : (state.vehicle.currentOdometer || 0)}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
         <div><label class="text-[11px] text-slate-500">Intervalo (KM)</label><input id="mrInt" type="number" required value="${r ? r.intervalKm : 10000}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
       </div>
+      <div><label class="text-[11px] text-slate-500">Valor / Custo estimado do serviço (R$)</label><input id="mrCost" type="number" step="0.01" min="0" placeholder="0,00" value="${r && r.estimatedCost ? r.estimatedCost : ''}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
       <button type="submit" class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold">Salvar</button>
     </form>
   `);
   document.getElementById('mRuleForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const rec = { id: r ? r.id : createId('m'), name: document.getElementById('mrName').value.trim(), category: document.getElementById('mrCat').value.trim() || 'Geral', lastKm: Number(document.getElementById('mrLastKm').value), lastDate: r ? r.lastDate : getTodayISO(), intervalKm: Number(document.getElementById('mrInt').value) };
+    const rec = { id: r ? r.id : createId('m'), name: document.getElementById('mrName').value.trim(), category: document.getElementById('mrCat').value.trim() || 'Geral', lastKm: Number(document.getElementById('mrLastKm').value), lastDate: r ? r.lastDate : getTodayISO(), intervalKm: Number(document.getElementById('mrInt').value), estimatedCost: Math.max(0, Number(document.getElementById('mrCost').value) || 0) };
     if (r) Object.assign(r, rec); else state.maintenanceItems.push(rec);
     await persist();
     closeModal();
@@ -615,7 +617,7 @@ function openCompleteMaintModal(id) {
         <div><label class="text-[11px] text-slate-500">KM</label><input id="cmKm" type="number" required value="${state.vehicle.currentOdometer || r.lastKm}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
       </div>
       <div class="grid grid-cols-2 gap-3">
-        <div><label class="text-[11px] text-slate-500">Custo (R$)</label><input id="cmCost" type="number" step="0.01" min="0" value="0" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
+        <div><label class="text-[11px] text-slate-500">Custo (R$)</label><input id="cmCost" type="number" step="0.01" min="0" value="${r.estimatedCost || 0}" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
         <div><label class="text-[11px] text-slate-500">Oficina / Local</label><input id="cmPlace" type="text" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" /></div>
       </div>
       <input id="cmNotes" placeholder="Observações (opcional)" class="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm" />
