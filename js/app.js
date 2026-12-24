@@ -989,3 +989,42 @@ async function init() {
 }
 
 init();
+
+/* v11-patch-applied */
+const V11_ODO = 271927;
+const V11_LOGS = [['2026-12-08',271110,0],['2026-12-09',271188,78],['2026-12-10',271222,34],['2026-12-11',271346,124],['2026-12-12',271362,16],['2026-12-13',271381,19],['2026-12-14',271415,34],['2026-12-15',271508,93],['2026-12-16',271608,100],['2026-12-17',271628,20],['2026-12-18',271724,96],['2026-12-19',271750,26],['2026-12-20',271763,13],['2026-12-21',271889,126],['2026-12-22',271927,38]].map(([date,km,delta])=>({date,km,delta}));
+const V11_RULES = [['v11_r_oil','Troca de óleo','Motor',261732,'2026-06-14',10000,205.48],['v11_r_f_oil','Filtro de óleo','Filtros',254169,'2026-02-04',10000,16.43],['v11_r_f_air','Filtro de ar','Filtros',254169,'2026-02-04',10000,37.39],['v11_r_f_fuel','Filtro de combustível','Filtros',254169,'2026-02-04',10000,15.29],['v11_r_brake','Pastilha / Fluido de freio','Freios',242681,'2025-08-30',30000,0],['v11_r_tire','Pneus — rodízio','Pneus',267123,'2026-10-09',10000,290],['v11_r_spark','Kit de vela e cabo de ignição','Ignição',268234,'2026-10-28',30000,229],['v11_r_belt','Correias','Motor',258775,'2026-04-19',50000,0]].map(([id,name,category,lastKm,lastDate,intervalKm,estimatedCost])=>({id,name,category,lastKm,lastDate,intervalKm,estimatedCost,alertKm:500}));
+const V11_UBER = [{period:'21/12 → 23/12/2026',total:224.05,tripsCount:23,bonus:0,days:[['2026-12-21',23,224.05,'1 cancel. R$ 4,14']]},{period:'14/12 → 21/12/2026',total:393.09,tripsCount:34,bonus:0,days:[['2026-12-18',11,144.98,''],['2026-12-16',12,133.17,''],['2026-12-15',11,114.94,'']]},{period:'07/12 → 14/12/2026',total:419.29,tripsCount:40,bonus:0,days:[['2026-12-11',17,189.80,''],['2026-12-09',14,142.58,''],['2026-12-07',9,86.91,'']]},{period:'30/11 → 07/12/2026',total:539.48,tripsCount:25,bonus:315.01,days:[['2026-12-02',8,72.06,'+ bônus R$ 315,01'],['2026-12-01',9,79.00,''],['2026-11-30',8,73.41,'']]}];
+const V11_S1 = [['drv_01','','Prego no pneu','2026-11-07',268992,35,''],['drv_02','v11_r_spark','Kit de vela e cabo de ignição','2026-10-28',268234,229,'Casa'],['drv_03','v11_r_tire','Pneus — rodízio','2026-10-09',267123,290,''],['drv_04','v11_r_oil','Troca de óleo','2026-06-14',261732,205.48,'Casa'],['drv_05','v11_r_belt','Correias','2026-04-19',258775,0,''],['drv_06','','Bucha da bandeja','2026-03-20',257278,0,'Dellavia'],['drv_07','','Homocinética','2026-03-20',257278,0,'Dellavia'],['drv_08','v11_r_f_air','Filtro de ar','2026-02-04',254169,37.39,''],['drv_09','v11_r_f_fuel','Filtro de combustível','2026-02-04',254169,15.29,''],['drv_10','v11_r_f_oil','Filtro de óleo','2026-02-04',254169,16.43,'']];
+const V11_S2 = [['drv_11','','Junta da tampa de válvula','2026-02-04',254169,0,''],['drv_12','v11_r_oil','Troca de óleo','2026-02-04',254169,0,''],['drv_13','','Bucha da barra estabilizadora','2026-02-02',254112,0,'Dellavia'],['drv_14','','Coxim','2026-02-02',254112,0,'Dellavia'],['drv_15','','Coxim do câmbio','2026-02-02',254112,0,'Dellavia'],['drv_16','','Calço de mola','2025-12-02',250391,36,'Dellavia'],['drv_17','','Articulação axial','2025-12-02',250391,157.5,'Dellavia'],['drv_18','','Terminal de direção','2025-12-02',250391,174.74,'Dellavia'],['drv_19','','Amortecedores','2025-12-02',250391,705,'Dellavia'],['drv_20','','Kit de amortecedor','2025-12-02',250391,335.2,'Dellavia'],['drv_21','','Coifa de roda','2025-12-02',250391,58.75,'Dellavia'],['drv_22','','Pneus (Dianteiros LD/LE, traseiro LD)','2025-12-02',250391,961.08,'Dellavia'],['drv_23','','Pneus — revisão alinhamento e troca','2025-11-12',248762,0,'Dellavia'],['drv_24','','Cubo e rolamento dianteiro','2025-10-11',246314,0,''],['drv_25','v11_r_oil','Troca de óleo','2025-09-13',244123,0,'']];
+const V11_S3 = [['drv_26','v11_r_brake','Fluido de freio','2025-08-30',242681,0,''],['drv_27','v11_r_brake','Pastilha de freio','2025-08-30',242681,0,''],['drv_28','','Troca de freio','2025-08-30',242681,0,''],['drv_29','','Pneus — alinhamento e balanceamento','2025-07-19',239409,0,'Dellavia'],['drv_30','v11_r_tire','Pneus — rodízio (2 tras. p/ diant.)','2025-07-19',239409,0,'Dellavia'],['drv_31','','Pneus (2 traseiros)','2025-07-19',239409,0,'Dellavia'],['drv_32','v11_r_f_fuel','Filtro de combustível','2025-06-01',236644,0,''],['drv_33','v11_r_f_oil','Filtro de óleo','2025-06-01',236644,0,''],['drv_34','v11_r_oil','Troca de óleo','2025-06-01',236644,0,''],['drv_35','','Alternador','2025-06-01',236000,0,'Casa'],['drv_36','',"Bomba d'água",'2025-04-01',231000,0,'Casa'],['drv_37','v11_r_belt','Correias','2025-04-01',231000,0,'Casa'],['drv_38','','Sistema de embreagem','2025-04-01',231000,0,'']];
+const V11_SRV = [...V11_S1,...V11_S2,...V11_S3].map(([id,ruleId,name,date,km,cost,place])=>({id,ruleId,name,date,km,cost,place,notes:'Drivvo'}));
+document.addEventListener('focusin',e=>{const el=e.target;if(el&&el.tagName==='INPUT'&&(el.type==='number'||el.inputMode==='decimal'||el.inputMode==='numeric'))setTimeout(()=>{try{el.select();}catch(_){}},10);});
+async function v11Boot(){
+ if(typeof state==='undefined'||!state)return;
+ if(!state.v11SeedApplied){
+  state.vehicle=state.vehicle||{};state.vehicle.odometer=Math.max(Number(state.vehicle.odometer)||0,V11_ODO);
+  state.maintenanceItems=Array.isArray(state.maintenanceItems)?state.maintenanceItems:[];
+  state.serviceHistory=Array.isArray(state.serviceHistory)?state.serviceHistory:[];
+  const rI=new Set(state.maintenanceItems.map(r=>r.id));
+  for(const r of V11_RULES){if(!rI.has(r.id)&&!state.maintenanceItems.some(x=>String(x.name||'').toLowerCase()===r.name.toLowerCase()))state.maintenanceItems.push({...r});}
+  const sI=new Set(state.serviceHistory.map(s=>s.id));
+  for(const s of V11_SRV){if(!sI.has(s.id))state.serviceHistory.push({...s});}
+  state.dailyLogs=V11_LOGS;state.uberReports=V11_UBER;state.v11SeedApplied=true;
+  if(typeof persist==='function')await persist();
+  if(typeof renderAll==='function')renderAll();
+  if(typeof showToast==='function')showToast('Pacote v11 carregado (38 serviços + 4 relatórios Uber)!');
+ }
+}
+setTimeout(v11Boot,900);
+function v11Cards(){
+ if(typeof state==='undefined'||!state)return;
+ const fm=v=>(Number(v)||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+ const fd=iso=>{const[y,m,d]=iso.split('-');return d+'/'+m+'/'+y;};
+ const ur=Array.isArray(state.uberReports)?state.uberReports:[];
+ if(ur.length&&!document.getElementById('v11UberCard')){
+  const t=document.getElementById('tab-dashboard')||document.querySelector('main section');
+  if(t){const tot=ur.reduce((s,w)=>s+w.total,0),tr=ur.reduce((s,w)=>s+w.tripsCount,0),bn=ur.reduce((s,w)=>s+(w.bonus||0),0),c=document.createElement('div');c.id='v11UberCard';c.className='rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2 my-3';c.innerHTML=`<div class="flex justify-between gap-2"><div><h3 class="text-sm font-bold">Relatórios Uber (30/11 → 23/12)</h3><p class="text-xs text-slate-400">${tr} corridas • Média ${fm((tot-bn)/Math.max(1,tr))}</p></div><b class="text-sm text-emerald-400">${fm(tot)}</b></div><details class="text-xs"><summary class="cursor-pointer font-semibold text-slate-400 py-1">Ver semanas e dias</summary><div class="mt-2 space-y-2">${ur.map(w=>`<div class="rounded-xl border border-slate-700 p-2"><div class="flex justify-between font-bold"><span>${w.period} (${w.tripsCount})</span><span class="text-emerald-400">${fm(w.total)}</span></div>${w.days.map(([d,n,a,nt])=>`<div class="flex justify-between text-slate-400"><span>${fd(d)} • ${n} corr.${nt?' ('+nt+')':''}</span><span>${fm(a)}</span></div>`).join('')}</div>`).join('')}</div></details>`;t.prepend(c);}
+ }
+}
+setTimeout(v11Cards,1400);
